@@ -9,7 +9,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync, execFile } from 'node:child_process';
 import { screenshots, validate, loadLedger } from '../lib/report.mjs';
 import { withRex } from '../lib/rexmcp.mjs';
 import { postRun } from '../lib/postrun.mjs';
@@ -36,6 +36,10 @@ import { needsReply, waitsReply } from '../lib/cmdreply.mjs';
 import * as auth from '../lib/auth.mjs';
 import { withAppToken, manifest, convertManifest, appStatus, owner as appOwner, readApp, APP_FILE } from '../lib/ghapp.mjs';
 import crypto from 'node:crypto';
+
+import { createCi, ciRunCommit, linkedPrs, forkOf, workflowsAt } from '../lib/ci.mjs';
+import { ensureRepo } from '../lib/worktrees.mjs';
+import { changesCiDefinition, runSandboxCi, adoptSandboxCi } from '../lib/sandboxci.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const argv = process.argv.slice(2);
@@ -335,6 +339,15 @@ function buildSummary(dir) {
   };
 }
 
+function runCiView(dir) {
+  const own = (() => { const pr = readJson(path.join(dir, 'context/pr.json')); const m = pr?.url?.match(/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/); return m ? { ...(ci.view(ci.get(m[1], Number(m[2]), pr.headRefOid)) ?? { state: 'not_started', repo: m[1], pr: Number(m[2]), sha: pr.headRefOid, jobs: [] }), checksUrl: `${pr.url}/checks`, paused: queueState().paused, parallel: ciParallel() } : null; })();
+  if (!own) return null;
+  const linked = linkedPrs(readJson(path.join(dir, 'context/pair.json')), repos()).map((p) => ({
+    ...p, record: p.sha ? ci.view(ci.get(p.repo, p.pr, p.sha)) : null,
+  }));
+  return { ...own, linked };
+}
+
 function detail(name) {
   const dir = path.join(RUNS, name);
   if (!fs.existsSync(dir)) return null;
@@ -355,6 +368,7 @@ function detail(name) {
     status: status(dir, name),
     stages: STAGES.map(({ id, label }) => ({ id, label })),
     log: runLog(dir, name),
+    ci: runCiView(dir),
     fast: read(path.join(dir, 'context/fast-checks.md')),
     notes: read(path.join(dir, 'notes.md')),
     prompt: read(path.join(dir, 'prompt.md')),
@@ -440,6 +454,7 @@ async function setConfig(patch) {
   if (patch.rules !== undefined) next.rules = prRules.cleanRules(patch.rules);
   if (['test', 'skip'].includes(patch.ruleDefault)) next.ruleDefault = patch.ruleDefault;
   if (EFFORTS.some((x) => x.id === patch.effort)) next.effort = patch.effort;
+  if (Number.isInteger(patch.ciParallel) && patch.ciParallel >= 1 && patch.ciParallel <= 8) next.ciParallel = patch.ciParallel;
   // The person credited with Miu on every report (a GitHub login, or empty).
   if (typeof patch.credit === 'string') {
     const login = patch.credit.trim().replace(/^@/, '');
@@ -552,6 +567,108 @@ const queueStatus = (live = liveRun()) => {
   };
 };
 
+// ---- CI beside the test (lib/ci.mjs): the pull request's own GitHub Actions
+// jobs, run in Miu's Sandbox CI containers on this server, never on GitHub.
+const CI_DIR = path.join(RUNS, '.ci');
+const ciParallel = () => Math.max(1, Math.min(8, Number(getConfig().ciParallel) || 2));
+const TOKENS = /\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,})\b/g;
+const ciScrub = (t) => conn.scrub(String(t ?? '')).replace(TOKENS, '[secret removed]');
+const gitAsync = (args, env, input) => new Promise((resolve, reject) => {
+  const child = execFile('git', args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 5 * 60 * 1000, ...(env ? { env: { ...process.env, ...env } } : {}) }, (e, out) => (e ? reject(new Error(String(e.stderr || e.message).trim().split('\n').pop())) : resolve(out.trim())));
+  // git can exit before it has read everything; its exit code tells.
+  if (input !== undefined) { child.stdin.on('error', () => {}); child.stdin.end(input); }
+});
+// The commit, its workflow files and what it changed, from the bare clone runs
+// use (lib/worktrees.mjs), under refs of CI's own so a run's fetch is not in
+// the way. The workflows are those of the branch the profile names (not the
+// pull request's, and not the base the pull request chose): a pull request
+// must not choose what runs on the server. A pull request whose own changes
+// touch .github/, .actrc, .env, .vars, .input, .secrets or .gitattributes is
+// not run at all. What the worker gets is a commit of Miu's own: the pull
+// request's files with that branch's copies of those. One repo's prepares go
+// one at a time (they share refs).
+const prepChains = new Map();
+const ciPrepare = (repo, pr, sha) => {
+  const next = (prepChains.get(repo) ?? Promise.resolve()).catch(() => {}).then(() => prepareNow(repo, pr, sha));
+  prepChains.set(repo, next);
+  return next;
+};
+async function prepareNow(repo, pr, sha) {
+  const p = prCache.list.find((x) => x.repo === repo && x.number === pr);
+  if (!p) throw new Error('it is not in the open pull request list yet');
+  const fork = forkOf(p, repo);
+  if (fork) return { fork };
+  const auth = await gh.gitAuthEnv(repo).catch(() => null);
+  const fallback = await gh.gitAuthEnv(repo, { fallback: true }).catch(() => null);
+  const bare = ensureRepo(repo, auth, fallback);
+  const trusted = profiles().find((x) => x.repo === repo)?.base_branch ?? 'main';
+  const base = p?.baseRefName ?? trusted;
+  for (const b of [trusted, base]) if (!/^[\w./-]+$/.test(b) || b.includes('..')) throw new Error('a base branch name is not plain');
+  // Branch names as hex in the local ref, so that release and release/2.1 can both be kept.
+  const ref = (b) => `refs/miu-ci/base-${Buffer.from(b).toString('hex')}`;
+  const specs = [`+refs/pull/${pr}/head:refs/miu-ci/pr-${pr}`, ...new Set([trusted, base].map((b) => `+refs/heads/${b}:${ref(b)}`))];
+  const fetch = async (env) => gitAsync(['-C', bare, 'fetch', '--quiet', '--force', `https://github.com/${repo}.git`, ...specs], env);
+  try { await fetch(auth); } catch (e) {
+    if (!fallback) throw new Error(`could not fetch the pull request or ${trusted}: ${e.message}`);
+    await fetch(fallback).catch((e2) => { throw new Error(`could not fetch the pull request or ${trusted}: ${e2.message}`); });
+  }
+  await gitAsync(['-C', bare, 'cat-file', '-e', `${sha}^{commit}`]).catch(() => { throw new Error(`commit ${sha.slice(0, 7)} is not on the pull request any more`); });
+  // What the pull request itself changes, from where it left its base.
+  const changed = (await gitAsync(['-C', bare, 'diff', '--no-renames', '--name-only', `${ref(base)}...${sha}`])
+    .catch((e) => { throw new Error(`could not tell what the pull request changes: ${e.message}`); })).split('\n').filter(Boolean);
+  if (changesCiDefinition(changed)) return { gitDir: bare, sha, workflows: [], changesCi: true, trustedBase: trusted };
+  const tip = await gitAsync(['-C', bare, 'rev-parse', '--verify', `${ref(trusted)}^{commit}`]);
+  const workflowsFrom = `${trusted}@${tip.slice(0, 7)}`;
+  const workflows = await workflowsAt((args) => gitAsync(['-C', bare, ...args]), tip);
+  const runSha = await ciRunCommit((args, env, input) => gitAsync(['-C', bare, ...args], env, input), sha, tip, `Miu CI: ${sha.slice(0, 12)} with the workflows of ${workflowsFrom}`);
+  // Kept under a ref so a gc of the clone does not take it while it waits.
+  const runRef = `refs/miu-ci/run-${pr}-${sha.slice(0, 12)}`;
+  await gitAsync(['-C', bare, 'update-ref', runRef, runSha]);
+  return { gitDir: bare, sha, runSha, runRef, workflows, workflowsFrom, changesCi: false, base, changed };
+}
+fs.mkdirSync(RUNS, { recursive: true });
+const ci = createCi({
+  dir: CI_DIR, prepare: ciPrepare, parallel: ciParallel, isPaused: () => queueState().paused, scrub: ciScrub,
+  coveredBy: (repo) => profiles().find((p) => p.repo === repo)?.fast_checks ?? [],
+  prCiFor: (repo) => profiles().find((p) => p.repo === repo)?.pr_ci,
+  runJob: (check, gitDir, sha, { onStart, spool }) => runSandboxCi(check, gitDir, process.env, { ref: sha, onStart, spool }),
+  adoptJob: adoptSandboxCi,
+  log: (m) => console.log(m),
+});
+// A pull request's CI at its head, lined up once per commit.
+function ciFor(repo, pr, { again = false, by = 'auto' } = {}) {
+  const sha = prCache.list.find((p) => p.repo === repo && p.number === pr)?.headRefOid;
+  return sha ? ci.ensure(repo, pr, sha, { again, by }) : null;
+}
+// What gets CI: the run going now, and what in the queue may start (all of it
+// in auto mode, what a person picked in manual mode). Paused: nothing new.
+function ciScan() {
+  if (!process.env.MIU_SANDBOX_USER || queueState().paused) return;
+  const st = queueState();
+  const live = liveRun();
+  const pr = live && readJson(path.join(RUNS, live, 'context/pr.json'));
+  const match = pr?.url?.match(/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/);
+  const linked = linkedPrs(live && readJson(path.join(RUNS, live, 'context/pair.json')), repos());
+  const active = new Map(linked.map((p) => [`${p.repo}#${p.pr}`, p.sha]));
+  if (match && pr.headRefOid && repos().includes(match[1])) active.set(`${match[1]}#${match[2]}`, pr.headRefOid);
+  const open = new Map(prCache.list.map((p) => [`${p.repo}#${p.number}`, p.headRefOid]));
+  const counts = new Map();
+  for (const p of prCache.list) counts.set(p.repo, (counts.get(p.repo) ?? 0) + 1);
+  ci.discardQueued((record) => {
+    const key = `${record.repo}#${record.pr}`;
+    if (active.get(key) === record.sha || !prCache.listed.has(record.repo)) return false;
+    const head = open.get(key);
+    if (!head) return (counts.get(record.repo) ?? 0) < 200;
+    return record.by !== 'person' && record.sha !== head;
+  });
+  for (const q of queue) if (!holdReason(q, st)) ciFor(q.repo, q.pr);
+  for (const [key, sha] of active) {
+    const [repo, prNumber] = key.split('#');
+    if (sha) ci.ensure(repo, Number(prNumber), sha);
+  }
+  ci.tick();
+}
+setInterval(() => { try { ciScan(); } catch (e) { console.error('ci:', e.message); } }, 10 * 1000);
 // Why automatic testing leaves a PR alone, or null: a draft, qa:skip, or the
 // rules in Settings (lib/prrules.mjs). The Test button and /miu ignore this.
 const skipReason = (p) => {
@@ -769,6 +886,7 @@ function unqueue(repo, pr) {
   if (i < 0) return;
   const [q] = queue.splice(i, 1);
   saveQueue();
+  ci.discardQueued((record) => record.repo === repo && record.pr === pr && record.by !== 'person');
   const p = prCache.list.find((p) => p.repo === repo && p.number === pr);
   const asks = [...L().request, L().retest];
   const hasRequestLabel = p && prCache.listed.has(repo) ? p.labels.some((l) => asks.includes(l)) : undefined;
@@ -1734,6 +1852,20 @@ const server = http.createServer((req, res) => {
     }
     if (url.pathname === '/api/queue') return json(queueStatus());
     if (url.pathname === '/api/prs') return json(prView());
+    if (url.pathname === '/api/ci') {
+      const repo = url.searchParams.get('repo'), pr = Number(url.searchParams.get('pr')), sha = url.searchParams.get('sha');
+      if (!gh.validRepo(repo) || !Number.isInteger(pr)) return json({ error: 'Unknown pull request' });
+      return json(ci.view(sha ? ci.get(repo, pr, sha) : ci.latest(repo, pr)));
+    }
+    // One CI job's log, as text. Secrets were taken out when it was written (lib/ci.mjs).
+    if (url.pathname === '/api/ci/log') {
+      if (cfg.required && !users.atLeast(role, 'member')) return deny('Only Miu members can read CI logs.');
+      const key = url.searchParams.get('key') ?? '', n = Number(url.searchParams.get('n'));
+      const text = safeName(key) ? ci.readLog(key, n) : null;
+      if (text == null) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('No log for that job.'); }
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Content-Disposition': 'inline' });
+      return res.end(text);
+    }
     if (url.pathname === '/api/history') {
       const repo = url.searchParams.get('repo'), n = Number(url.searchParams.get('pr'));
       if (!repos().includes(repo) || !Number.isInteger(n)) return json({ error: 'Unknown pull request' });
@@ -1856,6 +1988,18 @@ const server = http.createServer((req, res) => {
       if (url.pathname === '/api/unqueue') {
         unqueue(data.repo, Number(data.pr));
         return json({ ok: true });
+      }
+      if (url.pathname === '/api/ci/run') {
+        if (!process.env.MIU_SANDBOX_USER) return json({ error: 'Sandbox CI is not configured.' });
+        if (!repos().includes(data.repo) || !Number.isInteger(Number(data.pr))) return json({ error: 'Unknown pull request' });
+        const run = safeName(String(data.run ?? ''));
+        if (!run) return json({ error: 'Choose a QA run.' });
+        const seen = runCiView(path.join(RUNS, run));
+        const pr = Number(data.pr);
+        const member = [seen, ...(seen?.linked ?? [])].find((p) => p?.repo === data.repo && p.pr === pr && p.sha === data.sha);
+        if (!member) return json({ error: 'That commit is outside this QA run.' });
+        const r = ci.ensure(member.repo, member.pr, member.sha, { again: true, by: 'person' });
+        return json(r ? ci.view(r) : { error: 'That commit cannot be queued.' });
       }
       if (url.pathname === '/api/start') {
         if (queueState().paused) return json({ error: 'The QA queue is paused. Resume it before starting a run.' });

@@ -615,6 +615,14 @@ h3.h small { color: var(--muted); font-weight: 400; font-size: 13px; }
   .prrow .r .lab { text-align: left; }
   .convo .in { padding: 14px 16px 120px; } .panel .in { padding: 16px 16px 80px; }
 }
+.cihead { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; font-size: 13px; color: var(--ink2); }
+.cihead .sp { flex: 1; }
+.cirow { display: grid; grid-template-columns: 88px minmax(0, 1fr) auto auto; gap: 4px 14px; align-items: center; padding: 9px 2px; border-bottom: 1px solid var(--line); font-size: 13px; }
+.cirow .cil small { display: block; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.cirow .cid { color: var(--muted); font-size: 12.5px; white-space: nowrap; }
+.cirow a { color: var(--run); white-space: nowrap; }
+.cist { font-weight: 600; font-size: 12.5px; display: inline-flex; gap: 6px; align-items: center; }
+.cist.passed { color: var(--ok); } .cist.failed { color: var(--bad); } .cist.running, .cist.queued { color: var(--run); } .cist.not_run { color: var(--warn); } .cist.skipped { color: var(--muted); font-weight: 500; }
 </style>
 </head>
 <body>
@@ -1877,6 +1885,45 @@ function runTab(d) {
     '<details class="fold"><summary>Run log</summary><pre>' + esc(d.log) + '</pre></details>';
 }
 
+// The CI of the commit this run tested: each workflow job Miu ran in its
+// Sandbox CI containers (lib/ci.mjs), and the repo's own test suites the QA
+// run ran (context/fast-checks.md). Nothing here runs on GitHub.
+const CI_STATUS = { passed: 'Passed', failed: 'Failed', running: 'Running', queued: 'Queued', not_run: 'Not run', skipped: 'Not run here' };
+const ord = (n) => n + (n % 10 === 1 && n % 100 !== 11 ? 'st' : n % 10 === 2 && n % 100 !== 12 ? 'nd' : n % 10 === 3 && n % 100 !== 13 ? 'rd' : 'th');
+function ciJob(c, j) {
+  const t = j.status === 'running' ? fmtMin(Date.now() - j.startedAt) + ' so far' : j.finishedAt && j.startedAt ? fmtMin(j.finishedAt - j.startedAt) : '';
+  const note = j.status === 'queued' ? (c.paused ? 'the queue is paused' : j.place ? ord(j.place) + ' in the CI line' : 'in the CI line') + (j.waitReason ? '; ' + j.waitReason : '') : j.reason || '';
+  return '<div class="cirow"><span class="cist ' + esc(j.status) + '">' + (j.status === 'running' ? '<span class="spin" style="width:10px;height:10px"></span>' : '') + esc(CI_STATUS[j.status] || j.status) + '</span>' +
+    '<span class="cil"><b>' + esc(j.label) + '</b><small>' + esc(j.workflow + (j.job ? ', job ' + j.job : '')) + (note ? ' · ' + esc(note) : '') + '</small></span>' +
+    '<span class="cid">' + esc(t) + '</span><span class="cilog">' + (j.hasLog ? '<a href="/api/ci/log?key=' + encodeURIComponent(c.key) + '&n=' + j.n + '" target="_blank" rel="noopener" data-ext>Log</a>' : '') + '</span></div>';
+}
+function linkedCi(c) {
+  return (c.linked ?? []).map((p) => '<h3>' + esc(p.label) + ' #' + esc(p.pr) + '</h3>' +
+    (p.sha && !p.record?.jobs?.some((j) => j.status === 'running' || j.status === 'queued') ? ciRunButton(esc(p.repo) + '#' + p.pr, p.sha, 'Run CI') : '') +
+    (p.record?.jobs?.length ? p.record.jobs.map((j) => ciJob({ ...p.record, paused: c.paused }, j)).join('') : '<p>No CI results for this commit.</p>')).join('');
+}
+function ciRunButton(key, sha, label) {
+  return '<button class="btn" data-ci-run="' + esc(key) + '" data-ci-sha="' + esc(sha) + '">' + esc(label) + '</button>';
+}
+function ciTab(d) {
+  const c = d.ci;
+  const fast = d.fast ? '<details class="fold" style="margin-top:16px"' + (c ? '' : ' open') + '><summary>Repo test suites (run inside the QA run)</summary><div class="md">' + md(d.fast) + '</div></details>' : '';
+  if (!c) return '<div class="blank">This run names no pull request to read CI from.</div>' + fast;
+  const key = esc(c.repo) + '#' + c.pr;
+  const again = c.sha && c.state !== 'detecting' && !(c.jobs || []).some((j) => j.status === 'running' || j.status === 'queued')
+    ? ciRunButton(key, c.sha, c.state === 'not_started' ? 'Run CI' : 'Run CI again') : '';
+  const s = c.summary;
+  const line = { not_started: 'CI has not started for this commit. It starts when Miu tests the pull request, or now with Run CI.', detecting: 'Reading the workflows…', none: 'No PR CI in this repo. ' + (c.reason || ''), not_run: 'CI did not run: ' + (c.reason || 'unknown reason') }[c.state]
+    || (s.state === 'no_jobs' ? 'No CI job runs here for this pull request: each one says why below.'
+      : s.passed + ' of ' + s.total + ' passed' + (s.failed ? ', ' + s.failed + ' failed' : '') + (s.running ? ', ' + s.running + ' running' : '') + (s.queued ? ', ' + s.queued + ' queued' + (c.paused ? ' (the queue is paused)' : '') : '') + (s.not_run ? ', ' + s.not_run + ' not run' : '') + '.');
+  const at = (c.sha || '').slice(0, 7);
+  const from = c.workflowsFrom ? ' Workflows from ' + c.workflowsFrom + (c.listed ? ', as the profile lists them' : '') + '.' : '';
+  return '<div class="cihead"><span><b>CI at ' + esc(at) + '</b>, ' + esc(line + from) + '</span><span class="sp"></span>' + again +
+    (c.checksUrl ? '<a class="btn" href="' + esc(c.checksUrl) + '" target="_blank" rel="noopener" data-ext title="GitHub\'s own checks, read only">GitHub checks</a>' : '') + '</div>' +
+    (c.jobs && c.jobs.length ? '<div class="cijobs">' + c.jobs.map((j) => ciJob(c, j)).join('') + '</div>' : '') +
+    '<p class="h" style="margin-top:10px">Jobs run in Miu\'s Sandbox CI containers on this server, up to ' + esc(c.parallel) + ' at once across all pull requests, never on GitHub Actions. The workflows come from the profile\'s base branch, not the pull request; a pull request that changes .github/ is not run here, and Miu never runs a job that deploys, publishes, comments or notifies.</p>' + fast;
+}
+
 async function renderRun(force, cached) {
   const name = route();
   // A tab switch draws from the run already loaded; the next tick refreshes it.
@@ -1888,7 +1935,7 @@ async function renderRun(force, cached) {
   const fresh = ui.dataAt && Date.now() - ui.dataAt < 60000;
   const d = (cached || (ended && fresh && !force)) && ui.data && ui.dataName === name ? ui.data : await fetch('/api/runs/' + encodeURIComponent(name)).then((r) => r.ok ? r.json() : null);
   if (!d) { $('#main').innerHTML = '<div class="topbar">' + menuBtn + '<h1>Run not found</h1></div><div class="blank"><a href="#" style="color:var(--run)">Back to pull requests</a></div>'; return; }
-  const key = JSON.stringify([name, ui.tab, ui.q, ui.view, ui.panel, ui.mobPanel, d.log, $('#app').className, d.status, d.activity.length, d.activity.at(-1)?.status, d.evidence.length, d.shots.length, !!d.report, d.usage?.calls, d.reviews, d.fixes, d.steer]);
+  const key = JSON.stringify([name, ui.tab, ui.q, ui.view, ui.panel, ui.mobPanel, d.log, $('#app').className, d.status, d.activity.length, d.activity.at(-1)?.status, d.evidence.length, d.shots.length, !!d.report, d.usage?.calls, d.reviews, d.fixes, d.steer, d.ci]);
   if (!force && key === ui.key) return;
   ui.key = key; ui.data = d; if (ui.dataName !== name || d !== ui.dataPrev) ui.dataAt = Date.now(); ui.dataName = name; ui.dataPrev = d;
   if (ui.ov != null) return;
@@ -1901,8 +1948,8 @@ async function renderRun(force, cached) {
   if (sd) ui.steerDraft = { name, v: sd.value, f: document.activeElement === sd, a: sd.selectionStart, b: sd.selectionEnd };
   const st = d.status, pr = d.pr || {};
   const pill = st.state === 'running' ? '<span class="pill running"><span class="spin" style="width:10px;height:10px"></span>Test running</span>' : '<span class="pill ' + esc(st.verdict || st.state) + '">' + esc(st.verdict ? VERDICT[st.verdict] : STATE[st.state]) + '</span>';
-  const tabs = [['summary', 'Summary'], ['report', 'Report'], ['shots', 'Screenshots', d.shots.length], ['evidence', 'Evidence', d.evidence.length], ['history', 'History'], ['run', 'Run']];
-  const body = (ui.tab === 'summary' ? fixCard(d) : '') + { summary: summaryTab, report: reportTab, shots: shotsTab, evidence: evidenceTab, history: historyTab, run: runTab }[ui.tab](d);
+  const tabs = [['summary', 'Summary'], ['report', 'Report'], ['shots', 'Screenshots', d.shots.length], ['evidence', 'Evidence', d.evidence.length], ['history', 'History'], ['ci', 'CI'], ['run', 'Run']];
+  const body = (ui.tab === 'summary' ? fixCard(d) : '') + { summary: summaryTab, report: reportTab, shots: shotsTab, evidence: evidenceTab, history: historyTab, ci: (data) => ciTab(data) + linkedCi(data.ci ?? {}), run: runTab }[ui.tab](d);
   const idx = Math.max(-1, ...st.reached.map((id) => d.stages.findIndex((s) => s.id === id)));
   $('#main').innerHTML =
     '<div class="topbar">' + menuBtn + showSideBtn() + '<span class="title">' + esc(pr.title || d.name) + '</span><span class="sub">' + esc(REPO[(pr.url || '').split('/')[4]] || '') + ' #' + esc(pr.number) + (st.model ? ' · ' + esc(models(st.model)) : '') + (d.usage ? ' · ' + fmtMin(d.usage.wallMs) : '') + '</span>' + runPicker(d) + '<span class="sp"></span>' + pill +
@@ -1986,6 +2033,8 @@ document.addEventListener('click', async (e) => {
     if (r.error) await tell('Queue unchanged', r.error);
     return refreshPrs();
   }
+  const cr = t.closest('[data-ci-run]');
+  if (cr) { const [repo, pr] = cr.dataset.ciRun.split('#'); cr.disabled = true; const r = await post('/api/ci/run', { repo, pr: Number(pr), run: ui.data?.name, sha: cr.dataset.ciSha }); if (r.error) await tell('CI not started', r.error); ui.key = ''; return renderRun(true); }
   const testBtn = t.closest('[data-test]');
   if (testBtn) { const [repo, pr] = testBtn.dataset.test.split('#'); testBtn.disabled = true; testBtn.textContent = 'Queuing…'; const r = await post('/api/test', { repo, pr: Number(pr), full: testBtn.dataset.full === '1', force: testBtn.dataset.force === '1' }); if (r.error) await tell('Not queued', r.error); return refreshPrs(); }
   const unq = t.closest('[data-unqueue]');

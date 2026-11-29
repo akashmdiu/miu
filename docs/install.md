@@ -55,6 +55,12 @@ sudo bash install.sh --sandbox-user ubuntu
 
 Workflow steps run the pull request's code in Docker containers on this server, without the Docker socket. Give a workflow only the CI secrets you would give that code: the `ci_secrets` in the Sandbox account's `sandbox.local.yml`. A workflow that needs a secret with no entry there is reported as not run.
 
+### CI for paired pull requests
+
+When a QA run tests paired pull requests, the **CI** tab shows the jobs and logs for each tested commit. Miu uses the profile's base-branch workflows and skips pull requests that change CI definitions. The queue's pause also pauses new CI starts. The default is two jobs at a time. An admin can set `ciParallel` from 1 to 8.
+
+After a restart, the next dashboard takes over CI jobs that the previous dashboard started. The jobs keep writing to their local logs and retain their original time limit.
+
 ## After the installer
 
 1. **Owner account.** Open the address and go to `/auth/setup`. Enter the setup code the installer printed. You can also read it with `sudo cat /home/miu/.config/miu/setup-code`.
