@@ -6,6 +6,10 @@ import path from 'node:path';
 
 // A home of its own: the sign-in files live under it.
 process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-auth-'));
+// Sign-in stamps read Miu's storage. Keep that lookup in the test home.
+const fixtureKey = path.join(process.env.HOME, 'fixture-key');
+fs.writeFileSync(fixtureKey, '00'.repeat(32), { mode: 0o600 });
+process.env.MIU_SECRETS_KEY_FILE = fixtureKey;
 const { refusalIn, recordRefusal, refusal } = await import('../lib/authrefused.mjs');
 const runs = fs.mkdtempSync(path.join(os.tmpdir(), 'miu-runs-'));
 const run = (name, lines) => { const d = path.join(runs, name); fs.mkdirSync(d); fs.writeFileSync(path.join(d, 'agent-codex.jsonl'), lines.map((l) => JSON.stringify(l)).join('\n') + '\n'); return d; };
