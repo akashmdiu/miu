@@ -10,7 +10,6 @@ A filled-in example of every field. Copy its shape; the values are from an old r
   "round": 1,
   "context_line": "Tested Free #812 and Pro #307 together.",
   "verdict_summary": "One paragraph for the full report: the blocker in plain words and the claim it breaks, or what was verified.",
-  "verdict_rule": { "steer": "s1", "allow": "non_blocker" },
   "builds": [{ "label": "Free", "repo": "acme/shop", "pr": 812, "branch": "feat/x", "sha": "…", "version": "1.4.4" }],
   "linked_issues": ["acme/shop-pro#216"],
   "ran": "qa-dev.rex for the before state, qa-pr.rex for combos A, B and B-unlicensed (reset between them), nginx, PHP 8.3. Live OLS not run: not available to automated runs.",
@@ -29,6 +28,7 @@ A filled-in example of every field. Copy its shape; the values are from an old r
       "claim": "Copied files are served with a one-year immutable cache policy",
       "source": "pr_body",
       "visible": false,
+      "restates": "only on a criterion that restates a finding in context/waivers.json: its id, e.g. m3f9a",
       "results": { "A": { "status": "untestable", "needs": "server", "evidence": ["ev-020"], "note": "needs the plugin's nginx rule installed and nginx reloaded, which the QA site may not do; Apache is not available. Tried a reset, a fresh copy and an anonymous GET: 200 without the header (ev-020)" } }
     }
   ],

@@ -32,6 +32,7 @@ import * as gh from '../lib/github.mjs';
 import * as fixLib from '../lib/fix.mjs';
 import * as steer from '../lib/steer.mjs';
 import * as auth from '../lib/auth.mjs';
+import * as waive from '../lib/waivers.mjs';
 import { withAppToken, manifest, convertManifest, appStatus, owner as appOwner, readApp, APP_FILE } from '../lib/ghapp.mjs';
 import crypto from 'node:crypto';
 
@@ -128,6 +129,8 @@ function status(dir, name) {
     state, reached, verdict: state === 'running' ? null : verdict?.verdict ?? null, history,
     crashed: state === 'stopped' && !/stopped from the dashboard/.test(log),
     waiting: state === 'waiting' ? readJson(path.join(dir, 'waiting.json')) : null,
+    // Why the run did not test: which base, which commit, which files (qa-run, conflict.json).
+    conflict: state === 'conflict' ? readJson(path.join(dir, 'conflict.json')) : null,
     last: (log.trim().split('\n').pop() ?? '').replace(/^\[qa [\d:]+\] /, ''),
     // What the run is doing, in plain words, for the PR list (the raw log line
     // is on the run page).
@@ -230,7 +233,9 @@ function listRuns() {
       failed: sm ? sm.claims.filter((c) => c.state === 'fail').length : null,
       issues: sm ? sm.issues.length : null,
       last: st.state === 'running' ? st.last : null,
-      conflictKind: st.state === 'conflict' ? readJson(path.join(dir, 'conflict.json'))?.kind ?? 'conflict' : null,
+      conflictBase: st.conflict?.base ?? null,
+      conflictKind: st.state === 'conflict' ? st.conflict?.kind ?? 'conflict' : null,
+      conflictFiles: st.state === 'conflict' ? (st.conflict?.files ?? []).slice(0, 10) : null,
     };
   }).sort((a, b) => b.mtime - a.mtime);
 }
@@ -741,8 +746,14 @@ async function autoScan() {
   }
   pump();
 }
-setInterval(() => scanCommands().catch((e) => console.error('commands:', e.message)), 2 * 60 * 1000);
-setTimeout(() => scanCommands().catch((e) => console.error('commands:', e.message)), 8000);
+let commandScanBusy = false;
+function runCommandScan() {
+  if (commandScanBusy) return;
+  commandScanBusy = true;
+  scanCommands().catch((e) => console.error('commands:', e.message)).finally(() => { commandScanBusy = false; });
+}
+setInterval(runCommandScan, 2 * 60 * 1000);
+setTimeout(runCommandScan, 8000);
 const scan = () => autoScan().catch((e) => console.error('auto scan:', e.message));
 setInterval(scan, 2 * 60 * 1000);
 setTimeout(scan, 5000);
@@ -1094,9 +1105,70 @@ function sendFile(res, file) {
 //   /miu retest            test what changed since the last round
 //   /miu retest full       test everything again
 //   /miu test <what>       the same, with a note on what to look at
-// Miu answers with an eyes reaction and queues the run. Only org members and
-// collaborators count; anyone else's comment is ignored.
+//   /miu waive <id>...     accept findings as approved exceptions, with a
+//   Reason: <why>          "Reason:" line; from the next round (lib/waivers.mjs)
+//   /miu unwaive <id>...   take a waiver back
+// Miu answers with an eyes reaction and queues the run (a thumbs-up for a
+// waiver). Only org members and collaborators count; anyone else's comment is
+// ignored.
 const CMD_FILE = path.join(RUNS, '.commands.json');
+const WAIVERS_FILE = path.join(RUNS, '.waivers.json');
+
+// The findings of this PR's runs, newest first, each with its waiver id.
+function prFindings(repo, pr) {
+  const out = [];
+  // Only reports that went out: what the person saw (not a run still going).
+  for (const r of runsByPr().get(`${repo}#${pr}`) ?? []) {
+    if (!r.postedAt) continue;
+    const res = readJson(path.join(RUNS, r.name, 'results.json'));
+    const members = [{ key: `${repo}#${pr}` }, ...r.pairOthers].map(({ key, label }) => {
+      const [memberRepo, memberPr] = key.split('#');
+      return { key, repo: memberRepo, pr: Number(memberPr), label };
+    });
+    const match = waive.memberMatcher(members);
+    for (const i of res?.issues ?? []) {
+      const owner = match(i.pr);
+      if (owner && owner !== members[0].key) continue;
+      out.push({ waive_id: waive.issueId(i), previous_id: waive.issueId(i, 4), waivable: waive.waivable(i),
+        kind: i.kind ?? null, title: String(i.title ?? '').slice(0, 300), claim_broken: i.claim_broken ?? null,
+        rule: i.rule ? String(i.rule).slice(0, 300) : null, severity: waive.severityOf(i.severity), shared: !owner && members.length > 1 });
+    }
+  }
+  return out;
+}
+
+// One waive or unwaive comment. Returns the reply to post, or null.
+function waiveCommand(repo, pr, c, cmd) {
+  if (cmd.error) return `Nothing changed: ${cmd.error}.\n\n${waive.FORMAT}`;
+  const known = prFindings(repo, pr);
+  const find = (id) => {
+    const matches = known.filter((f) => f.waive_id === id || f.previous_id === id);
+    return new Set(matches.map((f) => f.waive_id)).size === 1 ? matches[0] : null;
+  };
+  const refused = cmd.op === 'waive' ? cmd.ids.filter((id) => !find(id)?.waivable) : [];
+  const ids = cmd.ids.filter((id) => !refused.includes(id));
+  if (ids.length) {
+    // What each id stands for, newest round first, so the next round's agent
+    // knows the finding, and a waiver never covers it grown more severe.
+    const what = (id) => { const f = find(id); return f ? { kind: f.kind, title: f.title, claim_broken: f.claim_broken, rule: f.rule, severity: f.severity } : {}; };
+    waive.writeStore(WAIVERS_FILE, waive.applyCommand(waive.readStore(WAIVERS_FILE), repo, pr, { ...cmd, ids }, { by: c.user.login, url: c.html_url, what }));
+    console.log(`${cmd.op} ${ids.join(' ')} on ${repo}#${pr} by ${c.user.login}`);
+  }
+  if (!refused.length) {
+    if (cmd.op === 'waive' && ids.some((id) => find(id)?.shared)) return 'Waiver recorded for the next round. A shared finding also needs a waiver on every PR that shares it.';
+    return null;
+  }
+  const why = refused.map((id) => `\`${id}\` ${find(id) ? 'is a CI failure, which is fixed in code' : 'matches no finding in Miu\'s reports on this PR'}`).join('; ');
+  return `${ids.length ? `Waived ${ids.map((x) => `\`${x}\``).join(', ')} from the next round. Not waived: ` : 'Nothing changed: '}${why}.\n\n${waive.FORMAT}`;
+}
+async function waiverPermission(repo, pr, comment) {
+  const login = comment.user?.login;
+  if (!login || comment.user?.type === 'Bot' || waive.login(login) !== login) return false;
+  const pull = await gh.rest('GET', `repos/${repo}/pulls/${pr}`);
+  if (!pull.user?.login || pull.user.login.toLowerCase() === login.toLowerCase()) return false;
+  const { permission } = await gh.rest('GET', `repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`);
+  return waive.mayWaive(login, pull.user.login, permission);
+}
 async function scanCommands() {
   if (!getConfig().commands) return;
   const st = readJson(CMD_FILE) ?? { since: new Date().toISOString(), done: [] };
@@ -1105,11 +1177,27 @@ async function scanCommands() {
     let comments;
     try { comments = await gh.restAll(`repos/${repo}/issues/comments?since=${encodeURIComponent(st.since)}`, { max: 300 }); } catch { continue; }
     for (const c of comments) {
-      const m = (c.body ?? '').match(/^\s*\/miu\s+(retest|test)\b(.*)$/im);
-      if (!m || st.done.includes(c.id) || !/\/pull\/\d+/.test(c.html_url)) continue;
+      // Miu's own comments (reports, replies) are never commands.
+      if (c.user?.type === 'Bot' && (c.body ?? '').includes(`<!-- ${project().marker}`)) continue;
+      const w = waive.parseWaive(c.body ?? '');
+      const m = !w && (c.body ?? '').match(/^\s*\/miu\s+(retest|test)\b(.*)$/im);
+      if ((!m && !w) || st.done.includes(c.id) || !/\/pull\/\d+/.test(c.html_url)) continue;
       st.done.push(c.id);
-      if (!['OWNER', 'MEMBER', 'COLLABORATOR'].includes(c.author_association)) continue;
+      if (!waive.mayCommand(c)) continue;
       const pr = Number(c.html_url.match(/\/pull\/(\d+)/)[1]);
+      if (w) {
+        // Recorded as done before anything is posted, so a crash never answers twice.
+        fs.writeFileSync(CMD_FILE, JSON.stringify(st, null, 2));
+        let reply;
+        try {
+          reply = await waiverPermission(repo, pr, c)
+            ? waiveCommand(repo, pr, c, w)
+            : 'A waiver requires write access to the repository and approval from someone other than the PR author.';
+        } catch (e) { console.error(`waive on ${repo}#${pr}:`, e.message); reply = `Miu could not record this, so nothing changed (${String(e.code ?? 'error')}). Please post the command again in a new comment later.`; }
+        if (reply) await gh.rest('POST', `repos/${repo}/issues/${pr}/comments`, { body: { body: `${reply}\n\n<!-- ${project().marker}-waive=${Number(c.id)} -->` } }).catch((e) => console.error(`reply on ${repo}#${pr}:`, e.message));
+        else await gh.rest('POST', `repos/${repo}/issues/comments/${c.id}/reactions`, { body: { content: '+1' } }).catch(() => {});
+        continue;
+      }
       const rest = m[2].trim();
       const full = /^full\b/i.test(rest);
       const note = (full ? rest.replace(/^full\b/i, '') : rest).trim();
