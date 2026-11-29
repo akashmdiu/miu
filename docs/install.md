@@ -43,6 +43,24 @@ Read [install.sh](../install.sh) before you run it. It changes the server as roo
 
 Codex runs commands inside bwrap. Ubuntu 24.04 lets a program create the user namespace that bwrap needs only if the program has an AppArmor profile. The installer adds a profile for the bwrap that ships with Codex, and for nothing else.
 
+## CI workflows through Sandbox
+
+Optional. A profile's fast check can run a GitHub Actions workflow ([profiles.md](profiles.md#a-ci-workflow-as-a-fast-check)) on this server, using Sandbox. Set Sandbox up on the server first, with `sb remote provision` from your own machine, and install [act](https://github.com/nektos/act) on it. Then name the account that owns Sandbox:
+
+```sh
+sudo bash install.sh --sandbox-user ubuntu
+```
+
+`miu` stays out of the `docker` group. The installer adds one sudo rule, `/etc/sudoers.d/miu-sandbox-ci`, that lets `miu` run `/usr/local/lib/miu/sandbox-ci` as that account and nothing else. The script gets the commit as a tar on stdin, runs it in a temporary folder and removes the folder afterwards. It expects Sandbox at `~/sandbox/sb-src/sb`.
+
+Workflow steps run the pull request's code in Docker containers on this server, without the Docker socket. Give a workflow only the CI secrets you would give that code: the `ci_secrets` in the Sandbox account's `sandbox.local.yml`. A workflow that needs a secret with no entry there is reported as not run.
+
+### CI for paired pull requests
+
+When a QA run tests paired pull requests, the **CI** tab shows the jobs and logs for each tested commit. Miu uses the profile's base-branch workflows and skips pull requests that change CI definitions. The queue's pause also pauses new CI starts. The default is two jobs at a time. An admin can set `ciParallel` from 1 to 8.
+
+After a restart, the next dashboard takes over CI jobs that the previous dashboard started. The jobs keep writing to their local logs and retain their original time limit.
+
 ## After the installer
 
 1. **Owner account.** Open the address and go to `/auth/setup`. Enter the setup code the installer printed. You can also read it with `sudo cat /home/miu/.config/miu/setup-code`.
@@ -53,6 +71,18 @@ Codex runs commands inside bwrap. Ubuntu 24.04 lets a program create the user na
 6. **Optional.** Set `CLOUDINARY_URL` under Settings so screenshots show inside the comment. To post the full report to agent-notes, set `AGENT_NOTES_TOKEN` and `AGENT_NOTES_MCP_URL` in `/home/miu/.config/miu/env`.
 
 Auto-test is on from the start, for pull requests opened or pushed after the install. Pull requests that already existed wait until you press **Test** on them. Posting to GitHub starts off: reports show only on the dashboard until you turn on posting under Settings. Read a few reports first, then turn it on.
+
+Use the queue controls on **Pull requests** to pause or resume starts. A running test keeps going. Miu starts automatic fixes only in Auto mode while the queue is unpaused. In **Manual** mode, new commits, request labels and `/miu retest` comments still add tests to the queue. Use **Start** on a queued pull request to run it. Hold keeps a request in place until you release it. Only an admin can switch modes on a dashboard that requires sign-in.
+
+On the server, run these commands from Miu's checkout as the account that runs the dashboard:
+
+```sh
+bin/miu-queue status
+bin/miu-queue manual
+bin/miu-queue start 'owner/repo#123'
+bin/miu-queue pause
+bin/miu-queue resume
+```
 
 ## Updating
 
@@ -70,7 +100,7 @@ journalctl -u miu -n 50
 
 ```sh
 sudo systemctl disable --now miu rexenv-headless
-sudo rm -rf /srv/miu /opt/miu /etc/miu /usr/local/lib/miu /etc/sudoers.d/miu /etc/apparmor.d/miu-codex-bwrap \
+sudo rm -rf /srv/miu /opt/miu /etc/miu /usr/local/lib/miu /etc/sudoers.d/miu /etc/sudoers.d/miu-sandbox-ci /etc/apparmor.d/miu-codex-bwrap \
   /etc/systemd/system/miu.service /etc/credstore.encrypted/miu-secrets-key /etc/caddy/conf.d/miu
 sudo userdel -r miu-agent; sudo userdel -r miu
 sudo apt-get remove rexenv

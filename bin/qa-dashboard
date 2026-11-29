@@ -9,7 +9,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync, execFile } from 'node:child_process';
 import { screenshots, validate, loadLedger } from '../lib/report.mjs';
 import { withRex } from '../lib/rexmcp.mjs';
 import { postRun } from '../lib/postrun.mjs';
@@ -31,9 +31,15 @@ import { labelNames, cleanPatch as cleanLabels, ROLES as LABEL_ROLES } from '../
 import * as gh from '../lib/github.mjs';
 import * as fixLib from '../lib/fix.mjs';
 import * as steer from '../lib/steer.mjs';
+import { modeOf, seedBaseline, queueOrigin, holdReason, dismissal, labelDismissed, labelGone, nextIndex, takeNext, pick, pairCandidates, pairCovered } from '../lib/queuectl.mjs';
+import { needsReply, waitsReply } from '../lib/cmdreply.mjs';
 import * as auth from '../lib/auth.mjs';
 import { withAppToken, manifest, convertManifest, appStatus, owner as appOwner, readApp, APP_FILE } from '../lib/ghapp.mjs';
 import crypto from 'node:crypto';
+
+import { createCi, ciRunCommit, linkedPrs, forkOf, workflowsAt } from '../lib/ci.mjs';
+import { ensureRepo } from '../lib/worktrees.mjs';
+import { changesCiDefinition, runSandboxCi, adoptSandboxCi } from '../lib/sandboxci.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const argv = process.argv.slice(2);
@@ -333,6 +339,15 @@ function buildSummary(dir) {
   };
 }
 
+function runCiView(dir) {
+  const own = (() => { const pr = readJson(path.join(dir, 'context/pr.json')); const m = pr?.url?.match(/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/); return m ? { ...(ci.view(ci.get(m[1], Number(m[2]), pr.headRefOid)) ?? { state: 'not_started', repo: m[1], pr: Number(m[2]), sha: pr.headRefOid, jobs: [] }), checksUrl: `${pr.url}/checks`, paused: queueState().paused, parallel: ciParallel() } : null; })();
+  if (!own) return null;
+  const linked = linkedPrs(readJson(path.join(dir, 'context/pair.json')), repos()).map((p) => ({
+    ...p, record: p.sha ? ci.view(ci.get(p.repo, p.pr, p.sha)) : null,
+  }));
+  return { ...own, linked };
+}
+
 function detail(name) {
   const dir = path.join(RUNS, name);
   if (!fs.existsSync(dir)) return null;
@@ -353,6 +368,7 @@ function detail(name) {
     status: status(dir, name),
     stages: STAGES.map(({ id, label }) => ({ id, label })),
     log: runLog(dir, name),
+    ci: runCiView(dir),
     fast: read(path.join(dir, 'context/fast-checks.md')),
     notes: read(path.join(dir, 'notes.md')),
     prompt: read(path.join(dir, 'prompt.md')),
@@ -375,7 +391,7 @@ function detail(name) {
 // runs/.config.json: { autoTest, model, post }. Posting is off unless the
 // user turns it on, so nothing reaches GitHub by default.
 const CONFIG_FILE = path.join(RUNS, '.config.json');
-// baseline: each open PR's head commit when auto-test was switched on. Only a
+// baseline: open PR heads from the first scan of each repo. Only a
 // PR whose head moves past it (a new PR or a new push) is tested on its own;
 // the backlog that was already open is tested only when someone asks.
 // connections: how each engine is reached, plan | api | off (lib/connections.mjs).
@@ -403,12 +419,13 @@ const runEngine = (model) => (model === 'auto' ? autoEngine() : engineOf(model))
 const refreshReady = () => conn.statusAll(getConfig().connections).then((all) => { lastReady = new Set(all.filter((c) => c.ready).map((c) => c.engine)); }).catch(() => {});
 setTimeout(refreshReady, 3000);
 setInterval(refreshReady, 5 * 60 * 1000);
-const snapshotHeads = async () => Object.fromEntries((await refreshPrs()).list.map((p) => [`${p.repo}#${p.number}`, p.headRefOid]));
 async function setConfig(patch) {
-  const next = { ...getConfig() };
+  const next = getConfig();
   if (typeof patch.autoTest === 'boolean') {
-    if (patch.autoTest && !next.autoTest) next.baseline = await snapshotHeads();
+    if (patch.autoTest && !next.autoTest && !next.manualListing) next.baseline = null;
     next.autoTest = patch.autoTest;
+    // A mode change after a successful scan keeps that scan's baseline.
+    if (next.autoTest === false && next.baseline) next.manualListing = true;
   }
   for (const k of ['post', 'slack', 'commands', 'testConflicts']) if (typeof patch[k] === 'boolean') next[k] = patch[k];
   // Turn one repo on or off; only repos with a test profile can be on.
@@ -437,6 +454,7 @@ async function setConfig(patch) {
   if (patch.rules !== undefined) next.rules = prRules.cleanRules(patch.rules);
   if (['test', 'skip'].includes(patch.ruleDefault)) next.ruleDefault = patch.ruleDefault;
   if (EFFORTS.some((x) => x.id === patch.effort)) next.effort = patch.effort;
+  if (Number.isInteger(patch.ciParallel) && patch.ciParallel >= 1 && patch.ciParallel <= 8) next.ciParallel = patch.ciParallel;
   // The person credited with Miu on every report (a GitHub login, or empty).
   if (typeof patch.credit === 'string') {
     const login = patch.credit.trim().replace(/^@/, '');
@@ -455,7 +473,7 @@ async function setConfig(patch) {
 }
 
 // Open pull requests in the three repos, cached for a minute.
-let prCache = { at: 0, list: [], error: null };
+let prCache = { at: 0, list: [], listed: new Set(), error: null };
 // The list is served from the cache at once and refreshed in the background
 // (stale-while-revalidate), so a slow GitHub never holds up a page.
 let prRefresh = null;
@@ -466,13 +484,19 @@ function fetchPrs(force) {
 function refreshPrs() {
   prRefresh ??= (async () => {
     const list = [];
-    let error = null;
+    const listed = new Set();
+    const errors = [];
     for (const repo of repos()) {
-      try { for (const p of await gh.openPrs(repo)) list.push({ repo, ...p, labels: (p.labels ?? []).map((l) => l.name) }); }
-      catch (e) { error = `Could not list pull requests in ${repo}: ${e.message.split('\n')[0]}`; }
+      try {
+        const prs = await gh.openPrs(repo);
+        list.push(...prs.map((p) => ({ repo, ...p, labels: (p.labels ?? []).map((l) => l.name) })));
+        listed.add(repo);
+      } catch (e) {
+        errors.push(`Could not list pull requests in ${repo}: ${e.message.split('\n')[0]}`);
+        list.push(...prCache.list.filter((p) => p.repo === repo));
+      }
     }
-    // Keep the last good list when GitHub fails outright.
-    prCache = list.length || !prCache.list.length ? { at: Date.now(), list, error } : { ...prCache, error };
+    prCache = { at: Date.now(), list, listed, error: errors.join(' | ') || null };
     refreshSignals(prCache.list);
     return prCache;
   })().finally(() => { prRefresh = null; });
@@ -517,8 +541,134 @@ const pairMoved = (run, heads) => (run?.pairOthers ?? []).filter((o) => heads.ha
 
 // The queue survives a restart of this server.
 const QUEUE_FILE = path.join(RUNS, '.queue.json');
-const queue = readJson(QUEUE_FILE) ?? [];
+const queue = (readJson(QUEUE_FILE) ?? []).map((q) => ({ ...q, by: queueOrigin(q) }));
 const saveQueue = () => { try { fs.writeFileSync(QUEUE_FILE, JSON.stringify(queue, null, 2)); } catch { /* runs dir missing */ } };
+const queueState = () => { const c = getConfig(); return { mode: modeOf(c), paused: !!c.paused }; };
+// Who changed them and when, for the dashboard's "paused by" line.
+async function setQueueState({ mode, paused }, by) {
+  if (mode === undefined && paused === undefined) return queueStatus();
+  if (mode !== undefined && !['auto', 'manual'].includes(mode)) throw new Error('The mode is auto or manual.');
+  if (paused !== undefined && typeof paused !== 'boolean') throw new Error('paused is true or false.');
+  if (mode !== undefined && mode !== queueState().mode) await setConfig({ autoTest: mode === 'auto' });
+  if (paused !== undefined && paused !== queueState().paused) {
+    const next = { ...(readJson(CONFIG_FILE) ?? {}), paused, pausedBy: paused ? by : null, pausedAt: paused ? new Date().toISOString() : null };
+    fs.mkdirSync(RUNS, { recursive: true });
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify(next, null, 2));
+  }
+  console.log(`queue: ${mode !== undefined ? `mode ${mode}` : ''}${mode !== undefined && paused !== undefined ? ', ' : ''}${paused !== undefined ? (paused ? 'paused' : 'resumed') : ''} by ${by}`);
+  if (paused === false || mode === 'auto') pump();
+  return queueStatus();
+}
+const queueStatus = (live = liveRun()) => {
+  const st = queueState(), c = getConfig();
+  return {
+    ...st, pausedBy: st.paused ? c.pausedBy ?? null : null, pausedAt: st.paused ? c.pausedAt ?? null : null, live, held: queueHeld,
+    queue: queue.map((q) => ({ key: `${q.repo}#${q.pr}`, by: q.by ?? 'earlier', held: !!q.held, waits: holdReason(q, st), why: q.why, full: !!q.full })),
+  };
+};
+
+// ---- CI beside the test (lib/ci.mjs): the pull request's own GitHub Actions
+// jobs, run in Miu's Sandbox CI containers on this server, never on GitHub.
+const CI_DIR = path.join(RUNS, '.ci');
+const ciParallel = () => Math.max(1, Math.min(8, Number(getConfig().ciParallel) || 2));
+const TOKENS = /\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,})\b/g;
+const ciScrub = (t) => conn.scrub(String(t ?? '')).replace(TOKENS, '[secret removed]');
+const gitAsync = (args, env, input) => new Promise((resolve, reject) => {
+  const child = execFile('git', args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 5 * 60 * 1000, ...(env ? { env: { ...process.env, ...env } } : {}) }, (e, out) => (e ? reject(new Error(String(e.stderr || e.message).trim().split('\n').pop())) : resolve(out.trim())));
+  // git can exit before it has read everything; its exit code tells.
+  if (input !== undefined) { child.stdin.on('error', () => {}); child.stdin.end(input); }
+});
+// The commit, its workflow files and what it changed, from the bare clone runs
+// use (lib/worktrees.mjs), under refs of CI's own so a run's fetch is not in
+// the way. The workflows are those of the branch the profile names (not the
+// pull request's, and not the base the pull request chose): a pull request
+// must not choose what runs on the server. A pull request whose own changes
+// touch .github/, .actrc, .env, .vars, .input, .secrets or .gitattributes is
+// not run at all. What the worker gets is a commit of Miu's own: the pull
+// request's files with that branch's copies of those. One repo's prepares go
+// one at a time (they share refs).
+const prepChains = new Map();
+const ciPrepare = (repo, pr, sha) => {
+  const next = (prepChains.get(repo) ?? Promise.resolve()).catch(() => {}).then(() => prepareNow(repo, pr, sha));
+  prepChains.set(repo, next);
+  return next;
+};
+async function prepareNow(repo, pr, sha) {
+  const p = prCache.list.find((x) => x.repo === repo && x.number === pr);
+  if (!p) throw new Error('it is not in the open pull request list yet');
+  const fork = forkOf(p, repo);
+  if (fork) return { fork };
+  const auth = await gh.gitAuthEnv(repo).catch(() => null);
+  const fallback = await gh.gitAuthEnv(repo, { fallback: true }).catch(() => null);
+  const bare = ensureRepo(repo, auth, fallback);
+  const trusted = profiles().find((x) => x.repo === repo)?.base_branch ?? 'main';
+  const base = p?.baseRefName ?? trusted;
+  for (const b of [trusted, base]) if (!/^[\w./-]+$/.test(b) || b.includes('..')) throw new Error('a base branch name is not plain');
+  // Branch names as hex in the local ref, so that release and release/2.1 can both be kept.
+  const ref = (b) => `refs/miu-ci/base-${Buffer.from(b).toString('hex')}`;
+  const specs = [`+refs/pull/${pr}/head:refs/miu-ci/pr-${pr}`, ...new Set([trusted, base].map((b) => `+refs/heads/${b}:${ref(b)}`))];
+  const fetch = async (env) => gitAsync(['-C', bare, 'fetch', '--quiet', '--force', `https://github.com/${repo}.git`, ...specs], env);
+  try { await fetch(auth); } catch (e) {
+    if (!fallback) throw new Error(`could not fetch the pull request or ${trusted}: ${e.message}`);
+    await fetch(fallback).catch((e2) => { throw new Error(`could not fetch the pull request or ${trusted}: ${e2.message}`); });
+  }
+  await gitAsync(['-C', bare, 'cat-file', '-e', `${sha}^{commit}`]).catch(() => { throw new Error(`commit ${sha.slice(0, 7)} is not on the pull request any more`); });
+  // What the pull request itself changes, from where it left its base.
+  const changed = (await gitAsync(['-C', bare, 'diff', '--no-renames', '--name-only', `${ref(base)}...${sha}`])
+    .catch((e) => { throw new Error(`could not tell what the pull request changes: ${e.message}`); })).split('\n').filter(Boolean);
+  if (changesCiDefinition(changed)) return { gitDir: bare, sha, workflows: [], changesCi: true, trustedBase: trusted };
+  const tip = await gitAsync(['-C', bare, 'rev-parse', '--verify', `${ref(trusted)}^{commit}`]);
+  const workflowsFrom = `${trusted}@${tip.slice(0, 7)}`;
+  const workflows = await workflowsAt((args) => gitAsync(['-C', bare, ...args]), tip);
+  const runSha = await ciRunCommit((args, env, input) => gitAsync(['-C', bare, ...args], env, input), sha, tip, `Miu CI: ${sha.slice(0, 12)} with the workflows of ${workflowsFrom}`);
+  // Kept under a ref so a gc of the clone does not take it while it waits.
+  const runRef = `refs/miu-ci/run-${pr}-${sha.slice(0, 12)}`;
+  await gitAsync(['-C', bare, 'update-ref', runRef, runSha]);
+  return { gitDir: bare, sha, runSha, runRef, workflows, workflowsFrom, changesCi: false, base, changed };
+}
+fs.mkdirSync(RUNS, { recursive: true });
+const ci = createCi({
+  dir: CI_DIR, prepare: ciPrepare, parallel: ciParallel, isPaused: () => queueState().paused, scrub: ciScrub,
+  coveredBy: (repo) => profiles().find((p) => p.repo === repo)?.fast_checks ?? [],
+  prCiFor: (repo) => profiles().find((p) => p.repo === repo)?.pr_ci,
+  runJob: (check, gitDir, sha, { onStart, spool }) => runSandboxCi(check, gitDir, process.env, { ref: sha, onStart, spool }),
+  adoptJob: adoptSandboxCi,
+  log: (m) => console.log(m),
+});
+// A pull request's CI at its head, lined up once per commit.
+function ciFor(repo, pr, { again = false, by = 'auto' } = {}) {
+  const sha = prCache.list.find((p) => p.repo === repo && p.number === pr)?.headRefOid;
+  return sha ? ci.ensure(repo, pr, sha, { again, by }) : null;
+}
+// What gets CI: the run going now, and what in the queue may start (all of it
+// in auto mode, what a person picked in manual mode). Paused: nothing new.
+function ciScan() {
+  if (!process.env.MIU_SANDBOX_USER || queueState().paused) return;
+  const st = queueState();
+  const live = liveRun();
+  const pr = live && readJson(path.join(RUNS, live, 'context/pr.json'));
+  const match = pr?.url?.match(/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/);
+  const linked = linkedPrs(live && readJson(path.join(RUNS, live, 'context/pair.json')), repos());
+  const active = new Map(linked.map((p) => [`${p.repo}#${p.pr}`, p.sha]));
+  if (match && pr.headRefOid && repos().includes(match[1])) active.set(`${match[1]}#${match[2]}`, pr.headRefOid);
+  const open = new Map(prCache.list.map((p) => [`${p.repo}#${p.number}`, p.headRefOid]));
+  const counts = new Map();
+  for (const p of prCache.list) counts.set(p.repo, (counts.get(p.repo) ?? 0) + 1);
+  ci.discardQueued((record) => {
+    const key = `${record.repo}#${record.pr}`;
+    if (active.get(key) === record.sha || !prCache.listed.has(record.repo)) return false;
+    const head = open.get(key);
+    if (!head) return (counts.get(record.repo) ?? 0) < 200;
+    return record.by !== 'person' && record.sha !== head;
+  });
+  for (const q of queue) if (!holdReason(q, st)) ciFor(q.repo, q.pr);
+  for (const [key, sha] of active) {
+    const [repo, prNumber] = key.split('#');
+    if (sha) ci.ensure(repo, Number(prNumber), sha);
+  }
+  ci.tick();
+}
+setInterval(() => { try { ciScan(); } catch (e) { console.error('ci:', e.message); } }, 10 * 1000);
 // Why automatic testing leaves a PR alone, or null: a draft, qa:skip, or the
 // rules in Settings (lib/prrules.mjs). The Test button and /miu ignore this.
 const skipReason = (p) => {
@@ -541,7 +691,7 @@ function prView() {
     // How many open PRs each rule matches now, for the Settings page.
     ruleHits: (getConfig().rules ?? []).map((r) => list.filter((p) => prRules.matches(r, p)).length),
     labelRoles: LABEL_ROLES,
-    error, fetchedAt: at, config: (({ baseline, ...c }) => c)(getConfig()), queue: queue.map((q) => `${q.repo}#${q.pr}`), queueHeld, disk: diskState(), queueFull: queue.filter((q) => q.full).map((q) => `${q.repo}#${q.pr}`),
+    error, fetchedAt: at, config: (({ baseline, baselinePending, labelDismissed, ...c }) => c)(getConfig()), queueState: queueStatus(live), queue: queue.map((q) => `${q.repo}#${q.pr}`), queueHeld, disk: diskState(), queueFull: queue.filter((q) => q.full).map((q) => `${q.repo}#${q.pr}`),
     prs: list.map((p) => {
       const all = runs.get(`${p.repo}#${p.number}`) ?? [];
       const atHead = all.find((r) => r.sha === p.headRefOid);
@@ -562,12 +712,12 @@ function prView() {
       const lastSignal = signalsBy.sort((x, y) => Date.parse(x.at) - Date.parse(y.at)).at(-1) ?? null;
       const needsRetestLabel = p.labels.includes(L().retest) && !(lastSignal && !lastSignal.stale && lastSignal.kind === 'label');
       let state = 'untested', why = null;
-      if (skipReason(p)) state = 'skipped';
       // A paired run is one test: the PR whose run it is shows it running; the
       // pair's other PRs say whose test they are in.
-      else if (atHead?.state === 'running' && atHead.via) { state = 'in_pair'; why = (atHead.pairOthers ?? []).find((o) => o.key === atHead.via)?.label ?? atHead.via; }
+      if (atHead?.state === 'running' && atHead.via) { state = 'in_pair'; why = (atHead.pairOthers ?? []).find((o) => o.key === atHead.via)?.label ?? atHead.via; }
       else if (atHead?.state === 'running') state = 'running';
       else if (queue.some((q) => q.repo === p.repo && q.pr === p.number)) state = 'queued';
+      else if (skipReason(p)) state = 'skipped';
       else if (personTesting) { state = 'person_testing'; why = qa?.ongoingBy ? `${qa.ongoingBy} is testing it` : L().ongoing; }
       // The newest run did not start testing: say what it waits for, and the
       // last result this commit got, if any.
@@ -605,26 +755,39 @@ function prView() {
 
 // full: test every claim again instead of only what changed since the last
 // round. note: what a reviewer asked for in a /miu comment.
-function enqueue(repo, pr, why, { full = false, note = '', force = false } = {}) {
+function enqueue(repo, pr, why, { full = false, note = '', force = false, by = 'auto', label = null, asked = false, head } = {}) {
   const have = queue.find((q) => q.repo === repo && q.pr === pr);
-  if (have) { if (full) have.full = true; if (force) have.force = true; if (note) have.note = note; saveQueue(); return { ok: true, queued: true }; }
-  queue.push({ repo, pr, why, full, force, note, at: Date.now() });
+  if (have) {
+    if (full) have.full = true; if (force) have.force = true; if (note) have.note = note;
+    if (by === 'person') { have.by = 'person'; have.held = false; } else if (by === 'github' && have.by !== 'person') have.by = 'github';
+    // A person or a /miu comment asked for it: no label decides any more.
+    if (by === 'person' || asked) have.at = Date.now();
+    if (head) have.head = head;
+    if (asked) have.label = null;
+    else if (label && have.label === undefined && have.by !== 'person') have.label = label;
+    saveQueue(); pump(); return { ok: true, queued: true, waits: holdReason(have, queueState()) };
+  }
+  const q = { repo, pr, why, by, held: false, full, force, note, at: Date.now(), ...(head ? { head } : {}), ...(label && by !== 'person' && !asked ? { label } : {}) };
+  queue.push(q);
   saveQueue();
   pump();
-  return { ok: true, queued: true };
+  return { ok: true, queued: true, waits: holdReason(q, queueState()) };
 }
 
 // Queue a PR unless another PR of its pair is already queued or running: one
 // paired run tests them all.
-async function enqueuePair(repo, pr, why) {
+async function enqueuePair(repo, pr, why, { by = 'auto', label = null, head } = {}) {
   let keys = [];
   try { keys = Object.values(await partnersOf(repo, pr)).map((x) => `${x.repo}#${x.number}`); } catch (e) { console.error('pair lookup:', e.message); }
+  const cfg = getConfig();
+  const key = `${repo}#${pr}`;
+  if (head && (label ? labelDismissed(cfg, key, head) : cfg.baseline?.[key] === head)) return { ok: true, queued: false };
   const live = liveRun();
   const dir = live && path.join(RUNS, live);
   const own = dir && readJson(path.join(dir, 'context/pr.json'))?.url?.match(/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/);
   const liveKeys = dir ? [own && `${own[1]}#${own[2]}`, ...(readJson(path.join(dir, 'context/pair.json')) ?? []).map((x) => `${x.repo}#${x.number}`)].filter(Boolean) : [];
-  if (keys.some((k) => queue.some((q) => `${q.repo}#${q.pr}` === k) || liveKeys.includes(k))) return { ok: true, queued: false, pairedWith: keys };
-  return enqueue(repo, pr, why);
+  if (keys.some((k) => queue.some((q) => `${q.repo}#${q.pr}` === k && !q.held) || (by === 'auto' && liveKeys.includes(k)))) return { ok: true, queued: false, pairedWith: keys };
+  return enqueue(repo, pr, why, { by, label, head });
 }
 
 // Start the next queued run when nothing is running.
@@ -632,8 +795,36 @@ async function enqueuePair(repo, pr, why) {
 // model's engine is not signed in (lib/connections.mjs); queueHeld says why.
 let queueHeld = null;
 let pumping = false;
+// Finished paired runs (verdict.json lists more than one member), for
+// pairCovered: a queued PR its pair's run already tested at its head does
+// not start again.
+function pairRuns() {
+  const out = [];
+  for (const name of fs.existsSync(RUNS) ? fs.readdirSync(RUNS) : []) {
+    const f = path.join(RUNS, name, 'verdict.json');
+    const v = readJson(f);
+    if (!(v?.members?.length > 1) || runAlive(path.join(RUNS, name))) continue;
+    const startedAt = Date.parse(runMeta(path.join(RUNS, name))?.started);
+    if (Number.isFinite(startedAt)) out.push({ name, key: v.members[0].key, startedAt, members: v.members });
+  }
+  return out;
+}
+async function coveredByPair(q) {
+  const runs = pairCandidates(q, pairRuns());
+  if (!runs.length) return null;
+  // Every member's head now: a paired result is stale once any of them moved.
+  const heads = new Map();
+  for (const m of new Set(runs.flatMap((r) => r.members.map((x) => x.key)))) {
+    const [repo, n] = m.split('#');
+    const pr = await gh.prBasic(repo, Number(n));
+    if (pr.state === 'OPEN') heads.set(m, pr.headRefOid);
+  }
+  const by = pairCovered(q, (k) => heads.get(k), runs);
+  return by ? `already tested at ${String(heads.get(`${q.repo}#${q.pr}`) ?? '').slice(0, 7)} with its pair in the paired run ${by}` : null;
+}
+
 async function pump() {
-  if (!queue.length || liveRun() || pumping) return;
+  if (pumping || liveRun() || nextIndex(queue, queueState()) < 0) return;
   pumping = true;
   try {
     const cfg = getConfig();
@@ -656,13 +847,20 @@ async function pump() {
       return;
     }
     queueHeld = null;
-  } catch (e) { console.error('queue check:', e.message); } finally { pumping = false; }
-  if (!queue.length || liveRun()) return;
-  const next = queue.shift();
-  saveQueue();
-  const cfg = getConfig();
-  const r = startRun({ repo: next.repo, pr: next.pr, model: cfg.model, dryRun: !cfg.post, full: next.full, force: next.force, note: next.note, slack: cfg.post && cfg.slack });
-  if (r.error) console.error(`Could not start ${next.repo}#${next.pr}: ${r.error}`);
+    const { next, dropped } = await takeNext(queue, queueState, {
+      readPr: gh.prBasic, asks: [...L().request, L().retest], busy: () => !!liveRun(),
+      covered: coveredByPair, log: (message) => console.error(message),
+    });
+    if (next || dropped.length) saveQueue();
+    if (!next) return;
+    const current = getConfig();
+    const r = startRun({ repo: next.repo, pr: next.pr, model: current.model, dryRun: !current.post, full: next.full, force: next.force, note: next.note, slack: current.post && current.slack });
+    if (r.error) console.error(`Could not start ${next.repo}#${next.pr}: ${r.error}`);
+  } catch (e) {
+    console.error('queue check:', e.message);
+  } finally {
+    pumping = false;
+  }
 }
 
 // A person's result label replaced Miu's (lib/prsignals.mjs supersededMiu):
@@ -683,67 +881,187 @@ async function tidyLabels() {
   });
 }
 
-// New pull requests and new commits get queued while auto-test is on.
+function unqueue(repo, pr) {
+  const i = queue.findIndex((q) => q.repo === repo && q.pr === pr);
+  if (i < 0) return;
+  const [q] = queue.splice(i, 1);
+  saveQueue();
+  ci.discardQueued((record) => record.repo === repo && record.pr === pr && record.by !== 'person');
+  const p = prCache.list.find((p) => p.repo === repo && p.number === pr);
+  const asks = [...L().request, L().retest];
+  const hasRequestLabel = p && prCache.listed.has(repo) ? p.labels.some((l) => asks.includes(l)) : undefined;
+  const d = dismissal(q, p?.headRefOid ?? q.head, hasRequestLabel);
+  if (d) {
+    const c = readJson(CONFIG_FILE) ?? {};
+    const key = `${repo}#${pr}`;
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify({ ...c, baseline: { ...(c.baseline ?? {}), [key]: d.baseline },
+      ...(d.label ? { labelDismissed: { ...(c.labelDismissed ?? {}), [key]: d.label } } : {}) }, null, 2));
+  }
+}
+
+// Put a person's picks first in the queue, including while paused.
+// One QA run starts at a time.
+function startPicked(prs, { full = false, by = 'someone' } = {}) {
+  if (!Array.isArray(prs) || !prs.length || prs.length > 20) throw new Error('Choose from 1 to 20 pull requests.');
+  const picks = prs.map((x) => ({ repo: x?.repo, pr: Number(x?.pr) }));
+  const bad = picks.find((x) => !repos().includes(x.repo) || !Number.isInteger(x.pr) || x.pr < 1);
+  if (bad) throw new Error(`${String(bad.repo).slice(0, 60)}#${bad.pr} is not a pull request Miu tests.`);
+  const front = pick(queue, picks, { full });
+  for (const q of front) q.why = `started by ${by}`;
+  saveQueue();
+  console.log(`queue: ${front.map((q) => `${q.repo}#${q.pr}`).join(', ')} started by ${by}`);
+  pump();
+  return { ok: true, started: front.map((q) => `${q.repo}#${q.pr}`), ...queueStatus() };
+}
+
+// ---- the same controls from a terminal on this server (bin/miu-queue).
+// The command writes a request into runs/.inbox and reads the answer there.
+// The folder is 0700 and Miu's own: the agent account (miu-agent) has no way
+// in, so it needs no sign-in and no network port. Code that already runs as
+// Miu's account (a profile's fast-check command) could write a request too,
+// but such code can change Miu's files anyway.
+const INBOX = path.join(RUNS, '.inbox');
+async function inboxAction(r) {
+  const key = (s) => { const m = String(s ?? '').match(/^([\w.-]+\/[\w.-]+)#(\d+)$/); if (!m) throw new Error(`${String(s).slice(0, 60)} is not owner/repo#number`); return { repo: m[1], pr: Number(m[2]) }; };
+  const by = `${r.by ? String(r.by).replace(/[^\w.@-]/g, '').slice(0, 40) : 'someone'} (terminal)`;
+  switch (r.action) {
+    case 'status': return queueStatus();
+    case 'auto': case 'manual': return setQueueState({ mode: r.action }, by);
+    case 'pause': return setQueueState({ paused: true }, by);
+    case 'resume': return setQueueState({ paused: false }, by);
+    case 'start': return startPicked((r.prs ?? []).map(key), { full: r.full === true, by });
+    case 'hold': case 'release': {
+      const { repo, pr } = key(r.pr);
+      const q = queue.find((x) => x.repo === repo && x.pr === pr);
+      if (!q) throw new Error(`${repo}#${pr} is not in the queue`);
+      q.held = r.action === 'hold'; saveQueue(); if (!q.held) pump();
+      console.log(`queue: ${repo}#${pr} ${q.held ? 'held' : 'released'} by ${by}`);
+      return queueStatus();
+    }
+    case 'unqueue': { const { repo, pr } = key(r.pr); unqueue(repo, pr); return queueStatus(); }
+    case 'stop': { if (!safeName(String(r.run ?? ''))) throw new Error('Name the run to stop'); const x = stopRun(String(r.run)); if (x.error) throw new Error(x.error); return x; }
+    default: throw new Error(`Unknown action ${String(r.action).slice(0, 30)}`);
+  }
+}
+async function readInbox() {
+  fs.mkdirSync(INBOX, { recursive: true, mode: 0o700 });
+  fs.chmodSync(INBOX, 0o700);
+  for (const f of fs.readdirSync(INBOX)) {
+    const file = path.join(INBOX, f);
+    let st; try { st = fs.lstatSync(file); } catch { continue; }
+    if (/\.reply$/.test(f)) { if (Date.now() - st.mtimeMs > 10 * 60 * 1000) fs.rmSync(file, { force: true }); continue; }
+    const id = f.match(/^([\w-]{8,64})\.json$/)?.[1];
+    if (!id) continue;
+    // Only a plain file of Miu's own account is a request.
+    if (!st.isFile() || (process.getuid && st.uid !== process.getuid())) { fs.rmSync(file, { force: true }); continue; }
+    let req = null; try { req = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* not JSON */ }
+    fs.rmSync(file, { force: true });
+    let reply;
+    try { reply = { ok: true, result: await inboxAction(req ?? {}) }; } catch (e) { reply = { ok: false, error: e.message }; }
+    const tmp = path.join(INBOX, `.${id}.tmp`);
+    fs.writeFileSync(tmp, JSON.stringify(reply, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, path.join(INBOX, `${id}.reply`));
+  }
+}
+// Made at start, so the command finds it before the first poll.
+fs.mkdirSync(INBOX, { recursive: true, mode: 0o700 });
+fs.chmodSync(INBOX, 0o700);
+let inboxBusy = false;
+setInterval(() => { if (inboxBusy) return; inboxBusy = true; readInbox().catch((e) => console.error('inbox:', e.message)).finally(() => { inboxBusy = false; }); }, 1500);
+
+// New pull requests and new commits get queued, in either mode: in auto mode
+// they start on their own, in manual mode they wait for a person.
 async function autoScan() {
   await tidyLabels().catch((e) => console.error('tidy labels:', e.message));
-  let cfg = getConfig();
-  if (cfg.autoTest && !cfg.baseline) {
-    // First start: remember today's heads instead of testing the whole backlog.
+  const { list, listed, error } = await refreshPrs();
+  if (error) console.error(`queue scan: ${error}`);
+  const enabled = repos();
+  const fresh = list.filter((p) => listed.has(p.repo) && enabled.includes(p.repo));
+  const baseline = seedBaseline(getConfig(), enabled, listed, fresh);
+  if (baseline) {
     fs.mkdirSync(RUNS, { recursive: true });
-    fs.writeFileSync(CONFIG_FILE, JSON.stringify({ ...cfg, baseline: await snapshotHeads() }, null, 2));
-    cfg = getConfig();
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify({ ...(readJson(CONFIG_FILE) ?? {}), ...baseline }, null, 2));
   }
-  if (cfg.autoTest) {
-    const { list } = await refreshPrs();
-    const runs = runsByPr();
-    const heads = new Map(list.map((p) => [`${p.repo}#${p.number}`, p.headRefOid]));
-    for (const p of list) {
-      // A request label (Settings) or the retest label on a PR asks, like
-      // /miu retest: taken whatever was tested before or open before
-      // auto-test. Miu takes the label off when it starts, so it being back
-      // asks again. A draft or the skip label still wins; a run of this PR in the
-      // last 30 minutes means the label did not come off, so no loop.
-      const asks = [...L().request, L().retest];
-      if (p.isDraft || p.labels.includes(L().skip) || p.labels.includes('qa:skip')) continue;
-      if (p.labels.some((l) => asks.includes(l))) {
-        const recent = (runs.get(`${p.repo}#${p.number}`) ?? []).some((r) => Date.now() - (Date.parse(r.startedAt ?? 0) || r.mtime) < 30 * 60 * 1000);
-        const busy = queue.some((q) => q.repo === p.repo && q.pr === p.number) || liveRun()?.startsWith(`${p.repo.split('/')[1]}-${p.number}-`);
-        // The label comes back when a run ends with no result. Two of those on
-        // this commit is enough: a new commit, or a person, asks again.
-        const empty = (runs.get(`${p.repo}#${p.number}`) ?? []).filter((r) => r.sha === p.headRefOid && ['no_result', 'inconclusive'].includes(r.verdict)).length;
-        if (empty >= 2) continue;
-        if (!recent && !busy) await enqueuePair(p.repo, p.number, `labelled ${p.labels.find((l) => asks.includes(l))}`);
-        continue;
-      }
-      if (skipReason(p)) continue;
-      if (cfg.baseline[`${p.repo}#${p.number}`] === p.headRefOid) continue;
-      // A person is on it, or already tested this commit: do not test twice.
-      const qa = signals.get(`${p.repo}#${p.number}`);
-      if (p.labels.includes(L().ongoing) && !liveRun()?.startsWith(`${p.repo.split('/')[1]}-${p.number}-`)) continue;
-      if (qa?.lastPerson && !qa.newCommitsSincePerson) continue;
-      if (qa?.labelReport && !qa.newCommitsSinceLabel) continue;
-      // A run stopped by a person does not count as tested. One that died on
-      // its own (crash) gets one more try, not a new run every scan.
-      const forSha = (runs.get(`${p.repo}#${p.number}`) ?? []).filter((r) => r.sha === p.headRefOid);
-      const crashed = forSha.filter((r) => r.state === 'stopped' && r.crashed);
-      // A run with no claims gets one more try. A waiting run is tried again
-      // an hour later, in case what it waited for (a build, a sign-in) is fixed.
-      const empty = forSha.filter((r) => ['no_result', 'inconclusive'].includes(r.verdict));
-      const waitedLong = (r) => r.state === 'waiting' && Date.now() - Date.parse(r.waiting?.at ?? 0) > 60 * 60 * 1000;
-      // With "Test pull requests with merge conflicts" on, a run that stopped
-      // at a conflict is not a test of this commit.
-      const skippedConflict = (r) => cfg.testConflicts && r.state === 'conflict' && r.conflictKind === 'conflict';
-      const mine = forSha.filter((r) => (r.state !== 'stopped' || (r.crashed && crashed.length >= 2))
-        && !(empty.includes(r) && empty.length < 2) && !waitedLong(r) && !skippedConflict(r));
-      const tested = mine.some((r) => r.state === 'running' || !pairMoved(r, heads).length);
-      if (!tested) await enqueuePair(p.repo, p.number, mine.length ? 'a paired PR changed' : 'new commits');
+  const asks = [...L().request, L().retest];
+  // The listing is capped, so absent PRs are checked directly before starting.
+  {
+    const byKey = new Map(fresh.map((p) => [`${p.repo}#${p.number}`, p]));
+    let changed = false;
+    for (let i = queue.length - 1; i >= 0; i--) {
+      const q = queue[i];
+      const p = byKey.get(`${q.repo}#${q.pr}`);
+      const reason = labelGone(q, p, asks);
+      if (!reason) continue;
+      queue.splice(i, 1);
+      changed = true;
+      console.log(`queue: dropped ${q.repo}#${q.pr}: ${reason}`);
     }
+    if (changed) saveQueue();
+  }
+  const runs = runsByPr();
+  const heads = new Map(fresh.map((p) => [`${p.repo}#${p.number}`, p.headRefOid]));
+  for (const p of fresh) {
+    const cfg = getConfig();
+    // A request label (Settings) or the retest label on a PR asks, like
+    // /miu retest: taken whatever was tested before or open before
+    // auto-test. Miu takes the label off when it starts, so it being back
+    // asks again. A draft or the skip label still wins; a run of this PR in the
+    // last 30 minutes means the label did not come off, so no loop.
+    if (p.isDraft || p.labels.includes(L().skip) || p.labels.includes('qa:skip')) continue;
+    if (p.labels.some((l) => asks.includes(l))) {
+      const recent = (runs.get(`${p.repo}#${p.number}`) ?? []).some((r) => !r.via && Date.now() - (Date.parse(r.startedAt ?? 0) || r.mtime) < 30 * 60 * 1000);
+      const busy = queue.some((q) => q.repo === p.repo && q.pr === p.number) || liveRun()?.startsWith(`${p.repo.split('/')[1]}-${p.number}-`);
+      // The label comes back when a run ends with no result. Two of those on
+      // this commit is enough: a new commit, or a person, asks again.
+      const empty = (runs.get(`${p.repo}#${p.number}`) ?? []).filter((r) => r.sha === p.headRefOid && ['no_result', 'inconclusive'].includes(r.verdict)).length;
+      if (empty >= 2) continue;
+      // A person took it out of the line at this commit (unqueue).
+      if (labelDismissed(cfg, `${p.repo}#${p.number}`, p.headRefOid)) continue;
+      const asked = p.labels.find((l) => asks.includes(l));
+      if (!recent && !busy) await enqueuePair(p.repo, p.number, `labelled ${asked}`, { by: 'github', label: asked, head: p.headRefOid });
+      continue;
+    }
+    if (skipReason(p)) continue;
+    if (cfg.baseline?.[`${p.repo}#${p.number}`] === p.headRefOid) continue;
+    // A person is on it, or already tested this commit: do not test twice.
+    const qa = signals.get(`${p.repo}#${p.number}`);
+    if (p.labels.includes(L().ongoing) && !liveRun()?.startsWith(`${p.repo.split('/')[1]}-${p.number}-`)) continue;
+    if (qa?.lastPerson && !qa.newCommitsSincePerson) continue;
+    if (qa?.labelReport && !qa.newCommitsSinceLabel) continue;
+    // A run stopped by a person does not count as tested. One that died on
+    // its own (crash) gets one more try, not a new run every scan.
+    const forSha = (runs.get(`${p.repo}#${p.number}`) ?? []).filter((r) => r.sha === p.headRefOid);
+    const crashed = forSha.filter((r) => r.state === 'stopped' && r.crashed);
+    // A run with no claims gets one more try. A waiting run is tried again
+    // an hour later, in case what it waited for (a build, a sign-in) is fixed.
+    const empty = forSha.filter((r) => ['no_result', 'inconclusive'].includes(r.verdict));
+    const waitedLong = (r) => r.state === 'waiting' && Date.now() - Date.parse(r.waiting?.at ?? 0) > 60 * 60 * 1000;
+    // With "Test pull requests with merge conflicts" on, a run that stopped
+    // at a conflict is not a test of this commit.
+    const skippedConflict = (r) => cfg.testConflicts && r.state === 'conflict' && r.conflictKind === 'conflict';
+    const mine = forSha.filter((r) => (r.state !== 'stopped' || (r.crashed && crashed.length >= 2))
+      && !(empty.includes(r) && empty.length < 2) && !waitedLong(r) && !skippedConflict(r));
+    const tested = mine.some((r) => r.state === 'running' || !pairMoved(r, heads).length);
+    if (!tested) await enqueuePair(p.repo, p.number, mine.length ? 'a paired PR changed' : 'new commits', { head: p.headRefOid });
   }
   pump();
 }
-setInterval(() => scanCommands().catch((e) => console.error('commands:', e.message)), 2 * 60 * 1000);
-setTimeout(() => scanCommands().catch((e) => console.error('commands:', e.message)), 8000);
-const scan = () => autoScan().catch((e) => console.error('auto scan:', e.message));
+// One scan at a time: a slow GitHub listing must not let a second scan act on
+// the same comments (a second reply, a second reaction).
+let cmdBusy = false;
+const runCommands = () => {
+  if (cmdBusy) return;
+  cmdBusy = true;
+  scanCommands().catch((e) => console.error('commands:', e.message)).finally(() => { cmdBusy = false; });
+};
+setInterval(runCommands, 2 * 60 * 1000);
+setTimeout(runCommands, 8000);
+let scanBusy = false;
+const scan = () => {
+  if (scanBusy) return;
+  scanBusy = true;
+  autoScan().catch((e) => console.error('auto scan:', e.message)).finally(() => { scanBusy = false; });
+};
 setInterval(scan, 2 * 60 * 1000);
 setTimeout(scan, 5000);
 setInterval(pump, 15 * 1000);
@@ -967,14 +1285,16 @@ function autoRounds(p, fixes) {
 async function fixScan() {
   const cfg = getConfig();
   const fixes = listFixes();
-  // A pushed fix is a new commit to test, even with auto-test off.
+  // Queue a pushed fix for testing. In manual mode it waits for a pick.
   for (const f of fixes.filter((x) => x.state === 'pushed' && Date.now() - Date.parse(x.at) < 3600 * 1000)) {
     const mark = path.join(FIXES, f.name, 'queued');
     if (fs.existsSync(mark)) continue;
     fs.writeFileSync(mark, new Date().toISOString());
     await enqueuePair(f.repo, f.pr, 'Miu pushed a fix');
   }
-  if (!cfg.fix.on || !cfg.fix.authors.length || liveFix()) return;
+  // The Fix button still works in manual mode and while the queue is paused.
+  const state = queueState();
+  if (state.paused || state.mode === 'manual' || !cfg.fix.on || !cfg.fix.authors.length || liveFix()) return;
   const authors = new Set(cfg.fix.authors.map((a) => a.toLowerCase()));
   const runs = runsByPr();
   for (const p of fetchPrs().list) {
@@ -1100,11 +1420,13 @@ const CMD_FILE = path.join(RUNS, '.commands.json');
 async function scanCommands() {
   if (!getConfig().commands) return;
   const st = readJson(CMD_FILE) ?? { since: new Date().toISOString(), done: [] };
+  st.replied ??= [];
   const started = new Date().toISOString();
   for (const repo of repos()) {
     let comments;
     try { comments = await gh.restAll(`repos/${repo}/issues/comments?since=${encodeURIComponent(st.since)}`, { max: 300 }); } catch { continue; }
     for (const c of comments) {
+      if (c.user?.type === 'Bot' && (c.body ?? '').includes(`<!-- ${project().marker}`)) continue;
       const m = (c.body ?? '').match(/^\s*\/miu\s+(retest|test)\b(.*)$/im);
       if (!m || st.done.includes(c.id) || !/\/pull\/\d+/.test(c.html_url)) continue;
       st.done.push(c.id);
@@ -1113,9 +1435,21 @@ async function scanCommands() {
       const rest = m[2].trim();
       const full = /^full\b/i.test(rest);
       const note = (full ? rest.replace(/^full\b/i, '') : rest).trim();
-      enqueue(repo, pr, `/miu from ${c.user.login}`, { full, note: note ? `${c.user.login}: ${note}` : '' });
+      enqueue(repo, pr, `/miu from ${c.user.login}`, { full, note: note ? `${c.user.login}: ${note}` : '', by: 'github', asked: true });
       await gh.rest('POST', `repos/${repo}/issues/comments/${c.id}/reactions`, { body: { content: 'eyes' } }).catch(() => {});
       console.log(`queued ${repo}#${pr} from /miu by ${c.user.login}${full ? ' (full)' : ''}`);
+      // Manual mode: say it waits for a person, once per trigger (lib/cmdreply.mjs).
+      // Recorded before the post, so nothing ever posts it twice.
+      const entry = queue.find((x) => x.repo === repo && x.pr === pr);
+      if (needsReply({ entry, mode: queueState().mode, replied: st.replied, commentId: c.id })) {
+        st.replied = [...st.replied, c.id].slice(-5000);
+        // done already holds this comment and since is still the scan's start: a crash after the post neither replies nor queues again.
+        fs.writeFileSync(CMD_FILE, JSON.stringify({ ...st, replied: st.replied }, null, 2));
+        const body = waitsReply({ publicUrl: authCfg().publicUrl, marker: project().marker, commentId: c.id, paused: queueState().paused });
+        await gh.rest('POST', `repos/${repo}/issues/${pr}/comments`, { body: { body } })
+          .then(() => console.log(`replied on ${repo}#${pr}: waits for a manual start`))
+          .catch((e) => console.error(`reply on ${repo}#${pr}:`, e.message));
+      }
     }
   }
   st.since = started;
@@ -1516,7 +1850,22 @@ const server = http.createServer((req, res) => {
       })), (e) => json({ error: e.message }));
       return;
     }
+    if (url.pathname === '/api/queue') return json(queueStatus());
     if (url.pathname === '/api/prs') return json(prView());
+    if (url.pathname === '/api/ci') {
+      const repo = url.searchParams.get('repo'), pr = Number(url.searchParams.get('pr')), sha = url.searchParams.get('sha');
+      if (!gh.validRepo(repo) || !Number.isInteger(pr)) return json({ error: 'Unknown pull request' });
+      return json(ci.view(sha ? ci.get(repo, pr, sha) : ci.latest(repo, pr)));
+    }
+    // One CI job's log, as text. Secrets were taken out when it was written (lib/ci.mjs).
+    if (url.pathname === '/api/ci/log') {
+      if (cfg.required && !users.atLeast(role, 'member')) return deny('Only Miu members can read CI logs.');
+      const key = url.searchParams.get('key') ?? '', n = Number(url.searchParams.get('n'));
+      const text = safeName(key) ? ci.readLog(key, n) : null;
+      if (text == null) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('No log for that job.'); }
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Content-Disposition': 'inline' });
+      return res.end(text);
+    }
     if (url.pathname === '/api/history') {
       const repo = url.searchParams.get('repo'), n = Number(url.searchParams.get('pr'));
       if (!repos().includes(repo) || !Number.isInteger(n)) return json({ error: 'Unknown pull request' });
@@ -1606,7 +1955,7 @@ const server = http.createServer((req, res) => {
       if (url.pathname === '/api/test') {
         // "Test now" from the list: queue it; it starts at once when nothing runs.
         if (!repos().includes(data.repo) || !Number.isInteger(Number(data.pr))) return json({ error: 'Unknown pull request' });
-        return json(enqueue(data.repo, Number(data.pr), 'asked from the dashboard', { full: data.full === true, force: data.force === true }));
+        return json(enqueue(data.repo, Number(data.pr), 'asked from the dashboard', { full: data.full === true, force: data.force === true, by: 'person' }));
       }
       // Change the order of the line: a pull request that matters more can go first.
       if (url.pathname === '/api/queue/move') {
@@ -1621,12 +1970,41 @@ const server = http.createServer((req, res) => {
         console.log(`queue: ${data.repo}#${data.pr} moved from ${i + 1} to ${queue.indexOf(item) + 1} by ${me?.name ?? 'the local user'}`);
         return json({ ok: true, queue: queue.map((q) => `${q.repo}#${q.pr}`) });
       }
+      const who = session?.login ?? me?.name ?? localName;
+      // Auto or manual, pause or resume the whole queue.
+      // Pause is for any member; the mode decides what Miu spends on its own, so it is an admin's, as auto-test was.
+      if (url.pathname === '/api/queue/control' && data.mode !== undefined && cfg.required && !admin) return deny('Only a Miu admin can switch between auto and manual. Members can pause and start tests.');
+      if (url.pathname === '/api/queue/control') { setQueueState({ mode: data.mode, paused: data.paused }, who).then(json, (e) => json({ error: e.message })); return; }
+      // Start the chosen pull requests in either mode.
+      if (url.pathname === '/api/queue/start') { try { return json(startPicked(data.prs, { full: data.full === true, by: who })); } catch (e) { return json({ error: e.message }); } }
+      // Set one queued pull request aside, or let it go again.
+      if (url.pathname === '/api/queue/hold') {
+        const q = queue.find((x) => x.repo === data.repo && x.pr === Number(data.pr));
+        if (!q) return json({ error: 'It is not in the queue any more: it started or was removed.' });
+        q.held = data.held !== false; saveQueue(); if (!q.held) pump();
+        console.log(`queue: ${q.repo}#${q.pr} ${q.held ? 'held' : 'released'} by ${who}`);
+        return json(queueStatus());
+      }
       if (url.pathname === '/api/unqueue') {
-        const i = queue.findIndex((q) => q.repo === data.repo && q.pr === Number(data.pr));
-        if (i > -1) { queue.splice(i, 1); saveQueue(); }
+        unqueue(data.repo, Number(data.pr));
         return json({ ok: true });
       }
-      if (url.pathname === '/api/start') return json(startRun({ repo: data.repo, pr: Number(data.pr), model: data.model, dryRun: data.dryRun !== false }));
+      if (url.pathname === '/api/ci/run') {
+        if (!process.env.MIU_SANDBOX_USER) return json({ error: 'Sandbox CI is not configured.' });
+        if (!repos().includes(data.repo) || !Number.isInteger(Number(data.pr))) return json({ error: 'Unknown pull request' });
+        const run = safeName(String(data.run ?? ''));
+        if (!run) return json({ error: 'Choose a QA run.' });
+        const seen = runCiView(path.join(RUNS, run));
+        const pr = Number(data.pr);
+        const member = [seen, ...(seen?.linked ?? [])].find((p) => p?.repo === data.repo && p.pr === pr && p.sha === data.sha);
+        if (!member) return json({ error: 'That commit is outside this QA run.' });
+        const r = ci.ensure(member.repo, member.pr, member.sha, { again: true, by: 'person' });
+        return json(r ? ci.view(r) : { error: 'That commit cannot be queued.' });
+      }
+      if (url.pathname === '/api/start') {
+        if (queueState().paused) return json({ error: 'The QA queue is paused. Resume it before starting a run.' });
+        return json(startRun({ repo: data.repo, pr: Number(data.pr), model: data.model, dryRun: data.dryRun !== false }));
+      }
       const rv = url.pathname.match(/^\/api\/runs\/([^/]+)\/review$/);
       if (rv && safeName(rv[1])) { setReview(rv[1], data, session?.login ?? localName).then(json, (e) => json({ error: e.message })); return; }
       const fx = url.pathname.match(/^\/api\/runs\/([^/]+)\/fix$/);
