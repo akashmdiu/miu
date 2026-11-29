@@ -35,7 +35,9 @@ import { findPartners, roleOf, keyOf } from '../lib/pairs.mjs';
 import { startStub } from '../lib/stub-renderer.mjs';
 import { withRex } from '../lib/rexmcp.mjs';
 import { fetchRef, checkoutSlot, ensureDeps, CACHE } from '../lib/worktrees.mjs';
-import { ensureSites, mount, reset, setConstants, writeGuardHosts, GUARD } from '../lib/warmsites.mjs';
+import { ensureSites, mount, reset, setConstants, writeGuardHosts, GUARD, SITES } from '../lib/warmsites.mjs';
+import { scratchPrefix } from '../lib/rules.mjs';
+import { LANE, qasiteShim } from '../lib/lane.mjs';
 import { project, projectText, profileOf, roles, mainFile } from '../lib/project.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -403,7 +405,8 @@ const depsEnv = { ...(await gh.composerAuthEnv(repo).catch(() => ({}))), ...proc
 const gitFallback = await gh.gitAuthEnv(repo, { fallback: true }).catch(() => null);
 const depsFallback = await gh.composerAuthEnv(repo, { fallback: true }).catch(() => null);
 
-// Worktrees are shared by every run, so only one run may use them at a time.
+// Worktrees are shared by every run in a lane, so only one run per lane may
+// use them at a time (lib/lane.mjs: another lane has its own).
 const lockFile = path.join(CACHE, 'run.lock');
 fs.mkdirSync(CACHE, { recursive: true });
 const holder = fs.existsSync(lockFile) ? Number(fs.readFileSync(lockFile, 'utf8')) : 0;
@@ -411,6 +414,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
 if (holder && holder !== process.pid && alive(holder)) { console.error(`Another QA run (pid ${holder}) is using the worktrees.`); process.exit(3); }
 fs.writeFileSync(lockFile, String(process.pid));
 process.on('exit', () => { try { if (Number(fs.readFileSync(lockFile, 'utf8')) === process.pid) fs.rmSync(lockFile); } catch { /* gone */ } });
+if (LANE) log(`lane ${LANE}: worktrees in ${CACHE}, QA sites ${SITES.pr} and ${SITES.dev}`);
 
 const builds = [];
 const slotInfo = {};
@@ -504,7 +508,6 @@ const hubUrl = (which) => {
   return dir && fs.existsSync(path.join(dir, 'app/vite.config.ts')) ? `http://localhost:${hubPorts[`QA_HUB_APP_PORT_${which.toUpperCase()}`]}` : `http://localhost:${hubPorts[`QA_HUB_PORT_${which.toUpperCase()}`]}`;
 };
 const envVars = { ...process.env, QA_RUN_DIR: runDir, QA_CACHE_DIR: CACHE, ...hubPorts, QA_EVIDENCE_DIR: path.join(runDir, 'evidence') };
-let rexBefore = new Set();
 let qaSites = null;
 const rexSites = (r) => (Array.isArray(r) ? r : (r?.sites ?? [])).map((x) => ({ id: x.id, domain: x.domain }));
 if (mode === 'full') {
@@ -513,7 +516,6 @@ if (mode === 'full') {
       const st = await rex.call('stack_status');
       const down = st.services.filter((x) => !x.optional && !x.running).map((x) => x.name);
       if (down.length) throw new Error(`rexenv services not running: ${down.join(', ')}`);
-      rexBefore = new Set(rexSites(await rex.call('list_sites')).map((x) => x.id));
     });
     // Redis for object-cache work; rexenv starts it on 127.0.0.1:16379.
     const redis = spawnSync('rex', ['service', 'start', 'redis'], { encoding: 'utf8', timeout: 60000 });
@@ -545,7 +547,7 @@ if (mode === 'full') {
         if (needHub) qaSites[w].hub = hubUrl(w);
       }
       write('sites.json', qaSites);
-      log(`rexenv: sites ready in ${((Date.now() - t0) / 1000).toFixed(1)}s, qa-pr.rex runs ${Object.values(qaSites.pr.runs).join(' + ')}, qa-dev.rex runs ${Object.values(qaSites.dev.runs).join(' + ')}`);
+      log(`rexenv: sites ready in ${((Date.now() - t0) / 1000).toFixed(1)}s, ${SITES.pr} runs ${Object.values(qaSites.pr.runs).join(' + ')}, ${SITES.dev} runs ${Object.values(qaSites.dev.runs).join(' + ')}`);
     }
   } catch (e) {
     infra.push({ what: `rexenv is not ready: ${e.message}`, impact: 'no test site', blocking: true });
@@ -577,7 +579,7 @@ async function rexCleanup() {
   try {
     await withRex(async (rex) => {
       for (const site of rexSites(await rex.call('list_sites'))) {
-        if (rexBefore.has(site.id) || !/\.scratch\./.test(site.domain)) continue;
+        if (!site.domain?.startsWith(scratchPrefix(runDir)) || !/\.scratch\./.test(site.domain)) continue;
         try { await rex.call('scratch_delete_site', { site_id: site.id }); log(`rexenv: deleted ${site.domain}`); } catch (e) { log(`rexenv: could not delete ${site.domain}: ${e.message}`); }
       }
     });
@@ -665,7 +667,7 @@ for (const [name, target] of [['qa-evidence', 'bin/qa-evidence'], ['hubenv', pat
   // qasite changes the QA sites, which belong to Miu's account: the agent
   // account reaches it only through its one sudo rule (lib/agentuser.mjs).
   const exe = AGENT_USER && name === 'qasite' ? AGENT_QASITE : path.join(ROOT, target);
-  fs.writeFileSync(path.join(binDir, name), `#!/usr/bin/env bash\nexec "${exe}" "$@"\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(binDir, name), name === 'qasite' ? qasiteShim(exe) : `#!/usr/bin/env bash\nexec "${exe}" "$@"\n`, { mode: 0o755 });
 }
 
 // Something the test needs is not there (a build, rexenv, a Hub, the AI

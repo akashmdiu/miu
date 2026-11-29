@@ -12,7 +12,7 @@ Your working directory is a checkout of the pull request at the commit Miu teste
 ## How to work
 
 <!-- only:site -->
-You have a real WordPress site, `qa-fix.rex`, that runs the pull request's code from your working directory: an edit there is live on the site at once. The other plugin runs at its base branch beside it. Use it the way the tester did, so a fix is proven the same way the problem was found.
+You have a real WordPress site, listed in `context/sites.json`, that runs the pull request's code from your working directory: an edit there is live on the site at once. The other plugin runs at its base branch beside it. Use it the way the tester did, so a fix is proven the same way the problem was found.
 
 1. Read `findings.md`, `report.md` (the steps and what was seen) and the code each finding points at.
 2. **Reproduce each finding on the site before you change anything.** Reset the site (`qasite reset fix`), set it up as the finding's steps say (activate the plugins, licence, settings, content) with `mcp__rexenv__site_wp_run`, then follow the steps and capture what you see: `mcp__rexenv__*` calls are recorded as evidence on their own; for HTTP use `qa-evidence http <label> <curl args>`, for a page as a person sees it `qa-evidence shot <label> <url> [WxH] [login-url]`, for a command `qa-evidence run <label> -- <command>`. Each prints an evidence id. Write the ids that show the problem as the finding's `before`.
