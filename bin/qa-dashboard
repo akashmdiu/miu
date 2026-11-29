@@ -47,7 +47,7 @@ const opt = (n, d) => { const i = argv.indexOf(n); return i > -1 ? argv[i + 1] :
 const PORT = Number(opt('--port', 4747));
 // 127.0.0.1 unless told otherwise; anything else turns sign-in on (lib/auth.mjs).
 const HOST = opt('--host', process.env.MIU_HOST || '127.0.0.1');
-const RUNS = path.resolve(opt('--runs', path.join(ROOT, 'runs')));
+const RUNS = path.resolve(opt('--runs', process.env.MIU_RUNS || path.join(ROOT, 'runs')));
 
 // Repos Miu can test are the ones with a test profile (lib/project.mjs);
 // the settings choose which of those it does test (all of them by default).

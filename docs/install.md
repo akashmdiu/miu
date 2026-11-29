@@ -30,7 +30,7 @@ Read [install.sh](../install.sh) before you run it. It changes the server as roo
 | Account `miu-agent` | Runs the AI agent. It cannot read anything that belongs to `miu`. |
 | rexenv, headless | The `rexenv` apt package, plus `rexenv-headless.service` running as `miu`. Its edge listens on `127.0.0.1:8180` and `127.0.0.1:8543`, so ports 80 and 443 stay free. |
 | Node, `claude`, `codex`, Chromium | `/opt/miu`, owned by root. Neither account can change them. |
-| Miu | `/srv/miu` (code, owned by root), with `runs/` and `.cache/` owned by `miu`. It runs as the `miu.service` unit on `127.0.0.1:4747`. |
+| Miu | `/srv/miu` points to the current commit in `/srv/miu-releases`. The `miu` account owns its runs and cache in `/srv/miu-data`. It runs as the `miu.service` unit on `127.0.0.1:4747`. |
 | Profiles | `/etc/miu/profiles` |
 | Settings and sign-ins | `/home/miu/.config/miu`. Tokens are stored in `keys.enc.json`, encrypted with AES-256-GCM. |
 | Secrets key | `/etc/credstore.encrypted/miu-secrets-key`, sealed with the machine's own key. systemd decrypts it for `miu.service` only. |
@@ -55,6 +55,14 @@ sudo bash install.sh --sandbox-user ubuntu
 
 Workflow steps run the pull request's code in Docker containers on this server, without the Docker socket. Give a workflow only the CI secrets you would give that code: the `ci_secrets` in the Sandbox account's `sandbox.local.yml`. A workflow that needs a secret with no entry there is reported as not run.
 
+### CI network
+
+The installer starts `miu-ci-net.service` when Sandbox CI is enabled. It gives CI jobs a dedicated Docker bridge and blocks traffic from that bridge to the server and private addresses. Jobs can reach the public internet for dependencies. Miu skips a job when the bridge is unavailable or the workflow needs services that act would put on another network. Configure a DNS resolver reachable from the CI bridge. A resolver on a blocked private address cannot resolve names for these jobs.
+
+To use an external action, approve its full `owner/repo@40-character-commit` in the root-owned `/etc/miu/ci-actions` file, one per line. Review the action and its dependencies for Docker builds before approving it. Local actions, Docker image actions and mutable refs are refused. The Sandbox user's home must not contain an `.actrc`.
+
+Finish existing CI jobs before enabling network isolation. Rolling back to an older release keeps the network rules and disables CI until an isolated worker is installed.
+
 ### CI for paired pull requests
 
 When a QA run tests paired pull requests, the **CI** tab shows the jobs and logs for each tested commit. Miu uses the profile's base-branch workflows and skips pull requests that change CI definitions. The queue's pause also pauses new CI starts. The default is two jobs at a time. An admin can set `ciParallel` from 1 to 8.
@@ -72,21 +80,29 @@ After a restart, the next dashboard takes over CI jobs that the previous dashboa
 
 Auto-test is on from the start, for pull requests opened or pushed after the install. Pull requests that already existed wait until you press **Test** on them. Posting to GitHub starts off: reports show only on the dashboard until you turn on posting under Settings. Read a few reports first, then turn it on.
 
-Use the queue controls on **Pull requests** to pause or resume starts. A running test keeps going. Miu starts automatic fixes only in Auto mode while the queue is unpaused. In **Manual** mode, new commits, request labels and `/miu retest` comments still add tests to the queue. Use **Start** on a queued pull request to run it. Hold keeps a request in place until you release it. Only an admin can switch modes on a dashboard that requires sign-in.
-
-On the server, run these commands from Miu's checkout as the account that runs the dashboard:
-
-```sh
-bin/miu-queue status
-bin/miu-queue manual
-bin/miu-queue start 'owner/repo#123'
-bin/miu-queue pause
-bin/miu-queue resume
-```
-
 ## Updating
 
 Run the installer again. It fetches Miu, reinstalls the dependencies and the CLIs, and restarts the service. It does not touch runs, settings, profiles or sign-ins.
+
+To deploy only Miu itself, use `bin/miu-release`, which the installer puts in `/usr/local/lib/miu`:
+
+```sh
+sudo /usr/local/lib/miu/miu-release deploy main      # or a branch, a tag or a full commit sha
+sudo /usr/local/lib/miu/miu-release rollback         # back to the release before
+sudo /usr/local/lib/miu/miu-release status
+```
+
+Before switching releases, `miu-release` runs `npm ci` and checks that the entry points can load their imports. A commit that fails the build or the check never goes live. Then it switches `/srv/miu` to the new folder with one rename, installs the release's CI worker in `/usr/local/lib/miu/versions/<commit>`, and restarts `miu.service`. Each release calls its own copy of the worker, so a run keeps the worker it started with; `/usr/local/lib/miu/sandbox-ci` is a symlink to the newest one. The sudo rule names both paths. If the dashboard does not answer within 30 seconds, it switches back and restarts the old release.
+
+You do not need to wait for tests to finish before you deploy:
+
+- The unit stops only the dashboard's own process on a restart (`KillMode=process`).
+- A QA run or a fix runs from the release folder it started in, to its end. The new dashboard shows it as running, as before.
+- New tests and CI jobs use the new release.
+
+Miu keeps the last three releases and any still in use. It keeps worker executables only for the current release and releases with a live process. Rollback reinstalls the matching worker. For a worker security update, wait for old runs to finish before deploying. Changes to the unit, the sudo rules or the system packages still need the installer.
+
+The first deploy on a server installed before releases existed stops the service and moves `runs/`, `.cache/` and `.agent-codex/` from the old `/srv/miu` folder to `/srv/miu-data`. It keeps that folder as a release, so `rollback` goes back to it. This one deploy refuses to run while a test is going, and with `--no-restart` (as the installer runs it) it leaves the service stopped until the installer starts it.
 
 ## Checking it works
 
@@ -100,7 +116,7 @@ journalctl -u miu -n 50
 
 ```sh
 sudo systemctl disable --now miu rexenv-headless
-sudo rm -rf /srv/miu /opt/miu /etc/miu /usr/local/lib/miu /etc/sudoers.d/miu /etc/sudoers.d/miu-sandbox-ci /etc/apparmor.d/miu-codex-bwrap \
+sudo rm -rf /srv/miu /srv/miu-releases /srv/miu-data /opt/miu /etc/miu /usr/local/lib/miu /etc/sudoers.d/miu /etc/sudoers.d/miu-sandbox-ci /etc/apparmor.d/miu-codex-bwrap \
   /etc/systemd/system/miu.service /etc/credstore.encrypted/miu-secrets-key /etc/caddy/conf.d/miu
 sudo userdel -r miu-agent; sudo userdel -r miu
 sudo apt-get remove rexenv
