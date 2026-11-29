@@ -139,3 +139,30 @@ names, and the command checks each one.
   goes when its pull request is merged or closed, or 48 hours after Miu's verdict
   with no new commits. Nothing new starts while the server has under 3 GB of memory
   free.
+- A Hub pull request's stack (`pr-hub-<n>`) is a whole Hub: hub, admin console,
+  renderer, Postgres, Mailpit and a WordPress site. A Free or Pro pull request
+  that names a Hub pull request shares that stack. It uses only the secrets its
+  template names, through Sandbox; never a production key, and never
+  xspeedcache.com or app.xspeedcache.com.
+- To test the admin console, `bin/qa-hub-signin` signs `miu-qa@wpdeveloper.com`
+  in. That address is staff only on test stacks (xspeed-dev-setup's full
+  template), and every mail a stack sends lands in its own Mailpit, on this
+  server's loopback. The helper reads the link there, deletes the mail, and
+  passes the second factor itself. The agent gets only a browser storage state
+  (0600, deleted after the run); no link, code or recovery code is printed,
+  logged or written. The stack's authenticator secret is kept in
+  `runs/.stacks/<stack>.totp` (0600), bound to that stack's incarnation, and
+  deleted when the stack is removed. An add keeps it, since the stack (and the
+  factor on its Hub) may survive one, and a file from another incarnation is
+  never used. Admin and app sign in each on their own; when the address already
+  has a factor and Miu holds no secret for it, the admin side fails as
+  `staff_factor_without_secret`, naming the stack.
+- On the same stacks, the agent gets a wp-admin session on the stack's public
+  WordPress (`wp-<stack>`) as its `miu-qa` administrator, for claims the Hub
+  must reach a site for (lib/wpsession.mjs, `pr-stack wp-session`). Miu makes
+  the token and sends it to the stack on stdin; WordPress keeps only its hash
+  and answers with signatures, so no output or log holds a working cookie. The
+  storage state is in `private/` (0600), the token in `private/redact.list`,
+  which `bin/qa-evidence` masks in every file it writes (lib/redact.mjs), and
+  the run's end ends that run's session only. Sessions last 4 hours at most.
+  The Hub's URL guard is unchanged: QA sites stay refused.
