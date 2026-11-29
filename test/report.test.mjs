@@ -167,6 +167,14 @@ test('a major issue still makes it partially OK', () => {
   assert.equal(judge(r).verdict, 'partial');
 });
 
+test('a run report link appears only when a dashboard URL was supplied', () => {
+  const { results, verdict, problems } = judge(base([{ id: 1, claim: 'x', results: { A: { status: 'pass', evidence: ['ev-001'] } } }]));
+  assert.doesNotMatch(renderComment(results, verdict, { problems }), /Open this run's report in Miu/);
+  const dashboardReportUrl = 'https://miu.example.test/reports/example-1';
+  const linked = renderComment(results, verdict, { problems, dashboardReportUrl });
+  assert.ok(linked.includes(`[Open this run's report in Miu](${dashboardReportUrl})`));
+});
+
 test('a failure seen once is not reported as a failure', () => {
   const r = base([{ id: 1, claim: 'x', results: { A: { status: 'fail', evidence: ['ev-001'] } } }],
     [{ severity: 'major', title: 'broken once', evidence: ['ev-001'] }]);

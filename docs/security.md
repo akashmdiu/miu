@@ -117,3 +117,5 @@ Each Miu has its own accounts ([lib/users.mjs](../lib/users.mjs)), kept in
 Put Miu behind a reverse proxy that terminates TLS, set `MIU_PUBLIC_URL` to the
 https address, and add `<MIU_PUBLIC_URL>/auth/callback` as a callback URL in
 the App's settings.
+
+When sign-in is required, dashboard runs can link to the saved report in the PR comment. The link includes the dashboard hostname and run name. Signed-in users can read the report as plain text.
