@@ -54,6 +54,18 @@ Codex runs commands inside bwrap. Ubuntu 24.04 lets a program create the user na
 
 Auto-test is on from the start, for pull requests opened or pushed after the install. Pull requests that already existed wait until you press **Test** on them. Posting to GitHub starts off: reports show only on the dashboard until you turn on posting under Settings. Read a few reports first, then turn it on.
 
+Use the queue controls on **Pull requests** to pause or resume starts. A running test keeps going. Miu starts automatic fixes only in Auto mode while the queue is unpaused. In **Manual** mode, new commits, request labels and `/miu retest` comments still add tests to the queue. Use **Start** on a queued pull request to run it. Hold keeps a request in place until you release it. Only an admin can switch modes on a dashboard that requires sign-in.
+
+On the server, run these commands from Miu's checkout as the account that runs the dashboard:
+
+```sh
+bin/miu-queue status
+bin/miu-queue manual
+bin/miu-queue start 'owner/repo#123'
+bin/miu-queue pause
+bin/miu-queue resume
+```
+
 ## Updating
 
 Run the installer again. It fetches Miu, reinstalls the dependencies and the CLIs, and restarts the service. It does not touch runs, settings, profiles or sign-ins.

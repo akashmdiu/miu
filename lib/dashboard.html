@@ -778,6 +778,16 @@ const menuBtn = '<button class="iconbtn mobmenu" data-act="menu" aria-label="Sho
 const MIU_MARK = '<svg class="m" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><mask id="miu-show" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64"><rect width="64" height="64" fill="#fff"/><g fill="#000"><rect x="20.9" y="29.6" width="5.2" height="8.6" rx="2.6"/><rect x="37.9" y="29.6" width="5.2" height="8.6" rx="2.6"/><path d="M26.6 44.4 L30.2 48 L37 41.2" fill="none" stroke="#000" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/></g></mask></defs><path d="M12.5 26 C11 20 12 13 14.2 8.6 Q15.2 6.6 17.2 7.9 L26 14.6 Q32 12.8 38 14.6 L46.8 7.9 Q48.8 6.6 49.8 8.6 C52 13 53 20 51.5 26 C55 31 55.5 36 54.5 41 C52.5 51.5 43 56 32 56 C21 56 11.5 51.5 9.5 41 C8.5 36 9 31 12.5 26 Z" fill="#ffffff" mask="url(#miu-show)"/></svg>';
 const showSideBtn = () => $('#app').classList.contains('noside') ? '<button class="iconbtn showside" data-act="side" title="Show the sidebar" aria-label="Show the sidebar">' + MIU_MARK + '<span class="x">' + I.side + '</span></button>' : '';
 
+function queueControls(q) {
+  if (!q) return '';
+  const mode = q.mode === 'manual' ? 'Manual testing' : 'Automatic testing';
+  const pause = q.paused ? ' · Paused' + (q.pausedBy ? ' by ' + esc(q.pausedBy) : '') : '';
+  const toggle = q.mode === 'manual' ? 'auto' : 'manual';
+  return '<div class="banner"><strong>' + mode + pause + '</strong> ' +
+    '<button class="btn" data-queue-pause="' + (q.paused ? '0">Resume queue' : '1">Pause queue') + '</button>' +
+    (ui.admin !== false ? ' <button class="btn" data-queue-mode="' + toggle + '">' +
+      (toggle === 'auto' ? 'Switch to auto' : 'Switch to manual') + '</button>' : '') + '</div>';
+}
 function renderPrs(force) {
   if (qdrag.key || qdrag.hold) return;
   const v = ui.prs;
@@ -787,7 +797,7 @@ function renderPrs(force) {
   const groups = { all: () => true, todo: (p) => ['untested', 'stale', 'retest', 'waiting'].includes(p.state), active: (p) => ['running', 'queued', 'person_testing'].includes(p.state) || p.fix?.state === 'running', tested: (p) => ['tested', 'tested_by_person'].includes(p.state), conflict: (p) => p.state === 'conflict' };
   const shown = inRepo.filter(groups[ui.filter] || groups.all);
   const n = Object.fromEntries(Object.entries(groups).map(([k, f]) => [k, inRepo.filter(f).length]));
-  const key = JSON.stringify([v.prs.map((p) => [p.repo, p.number, p.state, p.sha, p.run?.verdict, p.run?.last]), v.queue, v.queueHeld, v.disk?.usedPct >= 90, v.error, ui.filter, ui.repo, ui.find, ui.f, $('#app').className, Math.floor(Date.now() / 60000)]);
+  const key = JSON.stringify([v.prs.map((p) => [p.repo, p.number, p.state, p.sha, p.run?.verdict, p.run?.last]), v.queue, v.queueState, ui.admin, v.disk?.usedPct >= 90, v.error, ui.filter, ui.repo, ui.find, ui.f, $('#app').className, Math.floor(Date.now() / 60000)]);
   if (!force && key === ui.key && $('#prlist')) return;
   ui.key = key;
   const scroll = $('.scroll')?.scrollTop;
@@ -801,7 +811,7 @@ function renderPrs(force) {
     (v.error ? '<div class="banner">' + esc(v.error) + '</div>' : '') +
     (v.disk && v.disk.usedPct >= 90 ? '<div class="banner">The disk is ' + v.disk.usedPct + '% full (' + v.disk.freeGB + ' GB free). A run needs several GB; free some space before the next test.</div>' : '') +
     (v.queueHeld && v.queue.length ? '<div class="banner held">' + v.queue.length + ' queued, on hold. ' + esc(v.queueHeld) + ' <a href="#settings">Open Settings</a></div>' : '') +
-    '<div class="filters">' +
+    queueControls(v.queueState) + '<div class="filters">' +
     '<div class="fbar"><label class="fsearch"><svg class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg><input id="pq" type="search" placeholder="Search, or author: label: is: result: repo:" value="' + esc(ui.f.q) + '" aria-label="Search pull requests" autocomplete="off" spellcheck="false"></label>' +
     FILTERS.map((k) => fbtn(k)).join('') + '</div>' +
     '<div class="ftabs">' + [['all', 'All'], ['todo', 'Needs testing'], ['active', 'Running and queued'], ['tested', 'Tested'], ['conflict', 'Conflicts']].map(([k, l]) => '<button class="ftab' + (ui.filter === k ? ' on' : '') + '" data-filter="' + k + '">' + l + '<span class="n">' + n[k] + '</span></button>').join('') +
@@ -922,10 +932,8 @@ function rulesPanel(cfg) {
     '<span class="rw">then</span>' + customSelect({ attrs: 'data-rk="action-' + i + '"', value: r.action, options: RULE_ACTIONS, label: 'Action' }) +
     '<span class="rh" title="Open pull requests this rule matches now">' + (dirty ? '' : (hits[i] ?? 0) + ' open') + '</span>' +
     '<span class="ra"><button class="iconbtn" data-rule-move="' + i + ':-1" aria-label="Move up"' + (i ? '' : ' disabled') + '>↑</button><button class="iconbtn" data-rule-move="' + i + ':1" aria-label="Move down"' + (i < ui.rulesDraft.length - 1 ? '' : ' disabled') + '>↓</button><button class="iconbtn" data-rule-del="' + i + '" aria-label="Remove rule">×</button></span></div>').join('');
-  const off = !cfg.autoTest;
-  return '<h2 class="shead">Which pull requests to test</h2><p class="ssub">For automatic testing. Rules run top to bottom and the first one that matches decides. Drafts and the ' + esc(labelOf(cfg, 'skip')) + ' label always skip. The Test button, <code>/miu retest</code>, and the ' + esc([...new Set([...(cfg.labels?.request || []), labelOf(cfg, 'retest')])].join(', ')) + ' labels on a pull request always ask for a test.</p>' +
-    (off ? '<p class="rulesoff">Automatic testing is off, so these rules are not used yet. Turn it on above.</p>' : '') +
-    '<div class="instr rules' + (off ? ' dim' : '') + '">' + (rows || '<p class="h">No rules yet: every pull request is tested.</p>') +
+  return '<h2 class="shead">Which pull requests to test</h2><p class="ssub">For pull requests Miu adds on its own. Rules run top to bottom and the first one that matches decides. Drafts and the ' + esc(labelOf(cfg, 'skip')) + ' label always skip. The Test button, <code>/miu retest</code>, and the ' + esc([...new Set([...(cfg.labels?.request || []), labelOf(cfg, 'retest')])].join(', ')) + ' labels on a pull request always ask for a test.</p>' +
+    '<div class="instr rules">' + (rows || '<p class="h">No rules yet: every pull request is tested.</p>') +
     '<div class="rule last"><button class="btn" data-rule-add>Add rule</button><span class="sp"></span><span class="rw">Everything else</span>' + customSelect({ attrs: 'data-rk="default"', value: ui.ruleDefault, options: RULE_ACTIONS, label: 'Everything else' }) + '</div>' +
     '<div class="acts"><span class="saved" id="rule-msg">' + esc(rulesNote()) + '</span></div></div>';
 }
@@ -1234,7 +1242,7 @@ function renderSettings(force) {
         fixes: () => fixesPanel(cfg),
         rules: () =>
     '<p class="ssub">Whether Miu picks up pull requests on its own.</p><div class="settings one"><div class="sgroup">' +
-    srow({ cfg: 'autoTest', on: cfg.autoTest, title: 'Test new pull requests automatically', help: cfg.autoTest ? 'New pull requests and new commits, one at a time.' + (backlog ? ' The ' + backlog + ' open before only when you press Test.' : '') : 'Nothing runs on its own; press Test on a pull request.' }) +
+    srow({ cfg: 'autoTest', on: cfg.autoTest, title: 'Test new pull requests automatically', help: cfg.autoTest ? 'New pull requests and new commits, one at a time.' + (backlog ? ' The ' + backlog + ' open before only when you press Test.' : '') : 'Miu queues requests and new commits. Press Start to run a queued test.' }) +
     srow({ cfg: 'testConflicts', on: cfg.testConflicts, title: 'Test pull requests with merge conflicts', help: cfg.testConflicts ? 'Miu tests the branch as it is. The result may change once the conflicts are resolved.' : 'Miu asks the author to resolve the conflicts and tests the next commit.' }) +
     '</div></div>' + rulesPanel(cfg),
       }[tab]();
@@ -1496,17 +1504,21 @@ document.addEventListener('dragend', () => { qdrag.hold = false; clearDrop(); do
 
 // The ⋯ on a queued row: the dashboard's own menu, with the moves that make sense here.
 const DOTS = '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>';
-function queueMenu(id, pos, n) {
-  const opts = [pos > 1 && { id: 'top', label: 'Run next' }, pos > 1 && { id: 'up', label: 'Move up' }, pos < n && { id: 'down', label: 'Move down' }, { id: 'remove', label: 'Remove from queue' }].filter(Boolean);
+function queueMenu(id, pos, n, held) {
+  const opts = [pos > 1 && { id: 'top', label: 'Run next' }, pos > 1 && { id: 'up', label: 'Move up' }, pos < n && { id: 'down', label: 'Move down' }, { id: 'hold', label: held ? 'Release' : 'Hold' }, { id: 'remove', label: 'Remove from queue' }].filter(Boolean);
   return '<span class="csel qmenu" data-qact="' + esc(id) + '" data-value="" data-options="' + esc(JSON.stringify(opts)) + '"><button type="button" class="csel-btn" aria-haspopup="listbox" aria-expanded="false" aria-label="Queue actions">' + DOTS + '</button></span>';
 }
 document.addEventListener('change', async (e) => {
   const key = e.target.matches?.('[data-qact]') && e.target.dataset.qact;
   if (!key) return;
   const [repo, pr] = key.split('#'), to = e.target.dataset.value;
-  const r = to === 'remove' ? await post('/api/unqueue', { repo, pr: Number(pr) }) : await post('/api/queue/move', { repo, pr: Number(pr), to });
+  const item = { repo, pr: Number(pr) };
+  let r;
+  if (to === 'remove') r = await post('/api/unqueue', item);
+  else if (to === 'hold') r = await post('/api/queue/hold', { ...item, held: !ui.prs.queueState?.queue.find((q) => q.key === key)?.held });
+  else r = await post('/api/queue/move', { ...item, to });
   if (r.error) await tell('Not changed', r.error);
-  if (r.queue) { ui.prs.queue = r.queue; ui.key = ''; renderPrs(true); }
+  if (r.queue && to !== 'hold') { ui.prs.queue = r.queue; ui.key = ''; renderPrs(true); }
   refreshPrs();
 });
 function sortPrs(list) {
@@ -1601,9 +1613,12 @@ function prRow(p) {
   else if (p.state === 'running') lab = '<span class="v running" style="display:inline-flex;gap:6px;align-items:center"><span class="spin"></span>Test running</span>' + (run?.phase ? '<small>' + esc(run.phase) + (run.startedAt ? ', ' + Math.max(1, Math.round((Date.now() - Date.parse(run.startedAt)) / 60000)) + ' min' : '') + (p.pair && p.pair.length ? ', with ' + esc(p.pair.join(' and ')) : '') + '</small>' : '');
   else if (p.state === 'queued') {
     const pos = ui.prs.queue.indexOf(p.repo + '#' + p.number) + 1, n = ui.prs.queue.length, full = (ui.prs.queueFull || []).includes(p.repo + '#' + p.number);
-    lab = '<span class="v queued">Queued' + (full ? ', full test' : '') + '</span>' + (pos ? '<small>' + (pos === 1 ? 'next' : pos + ' of ' + n) + '</small>' : '');
-    // One quiet menu for the line: run it next, move it, or take it out.
-    action = queueMenu(id, pos, n);
+    const entry = ui.prs.queueState?.queue.find((q) => q.key === p.repo + '#' + p.number);
+    const why = { paused: 'Queue paused', held: 'On hold', manual: 'Waiting for a manual start' }[entry?.waits];
+    lab = '<span class="v queued">Queued' + (full ? ', full test' : '') + '</span>' +
+      (why ? '<small>' + why + '</small>' : pos ? '<small>' + (pos === 1 ? 'next' : pos + ' of ' + n) + '</small>' : '');
+    const canPick = ui.prs.queueState?.mode === 'manual' && (entry?.by === 'auto' || entry?.by === 'github');
+    action = (canPick ? '<button class="btn primary" data-queue-start="' + id + '">Start</button>' : '') + queueMenu(id, pos, n, entry?.held);
   }
   else if (p.state === 'stale') { lab = '<span class="v stale">New commits</span><small>last test: ' + esc(run.verdict ? VERDICT[run.verdict] : STATE[run.state]) + '</small>'; action = (run.verdict && !['inconclusive', 'no_result'].includes(run.verdict) ? '<button class="btn" data-test="' + id + '" data-full="1" title="Test every claim again, not only what changed">Full test</button><button class="btn primary" data-test="' + id + '" title="Test what changed since the last round, plus regressions">Test changes</button>' : '<button class="btn primary" data-test="' + id + '">Test</button>'); }
   else if (p.state === 'tested_by_person') { const r = p.qa.lastPerson; lab = '<span class="v ' + esc(r.verdict) + '">' + esc(r.kind === 'label' ? (r.verdict === 'ok' ? 'Ready for merge' : 'Reported bugs') : (VERDICT[r.verdict] || 'Tested')) + '</span><small>by ' + esc(r.by) + ', ' + ago(Date.parse(r.at)) + (r.url ? ' · <a href="' + esc(r.url) + '" target="_blank" rel="noopener" data-ext>report</a>' : r.kind === 'label' ? ' · label' : '') + '</small>'; action = '<button class="btn" data-test="' + id + '" title="Miu tests it as well">Test with Miu</button>'; }
@@ -1957,6 +1972,20 @@ document.addEventListener('click', async (e) => {
   if (t.closest('[data-ext]')) return;
   const rv = t.closest('[data-review]');
   if (rv) { rv.disabled = true; const r = await post('/api/runs/' + encodeURIComponent(route()) + '/review', { key: rv.dataset.review, state: rv.dataset.state || null, title: rv.dataset.title }); if (r.error) await tell('Not saved', r.error); else if (r.pr && r.pr !== 'updated') await tell('Saved here only', 'The PR comment was ' + r.pr + '.'); ui.key = ''; return tick(); }
+  const control = t.closest('[data-queue-pause], [data-queue-mode], [data-queue-start]');
+  if (control) {
+    control.disabled = true;
+    const { queuePause, queueMode, queueStart } = control.dataset;
+    let r;
+    if (queueStart) {
+      const [repo, pr] = queueStart.split('#');
+      r = await post('/api/queue/start', { prs: [{ repo, pr: Number(pr) }] });
+    } else {
+      r = await post('/api/queue/control', queueMode ? { mode: queueMode } : { paused: queuePause === '1' });
+    }
+    if (r.error) await tell('Queue unchanged', r.error);
+    return refreshPrs();
+  }
   const testBtn = t.closest('[data-test]');
   if (testBtn) { const [repo, pr] = testBtn.dataset.test.split('#'); testBtn.disabled = true; testBtn.textContent = 'Queuing…'; const r = await post('/api/test', { repo, pr: Number(pr), full: testBtn.dataset.full === '1', force: testBtn.dataset.force === '1' }); if (r.error) await tell('Not queued', r.error); return refreshPrs(); }
   const unq = t.closest('[data-unqueue]');
