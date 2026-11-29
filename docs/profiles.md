@@ -45,6 +45,33 @@ The quickest way to get one: on the dashboard's **GitHub** page, press **Make a 
 | `cross_repo` | Optional. What the agent should check across repositories, in words. |
 | `not_in_ci` | Optional. Things the QA machine cannot cover. The report lists them as not covered. |
 
+## A CI workflow as a fast check
+
+A fast check can run one of the repository's GitHub Actions workflows instead of a command. Miu runs it with Sandbox on its own server, so the server has to be set up first ([install.md](install.md#ci-workflows-through-sandbox)).
+
+```json
+{
+  "label": "CI",
+  "when": "\\.php$",
+  "sandbox_ci": {
+    "workflow": ".github/workflows/test.yml",
+    "job": "phpunit",
+    "matrix": { "php": "8.3" },
+    "timeout_minutes": 30
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `workflow` | The workflow file, directly in `.github/workflows`. Required. |
+| `job` | The job id to run. Required. |
+| `matrix` | The matrix values to run, when the job has a matrix. They must pick out exactly one combination; add one fast check for each combination you want. |
+| `event` | The GitHub event the run simulates. The default is `pull_request`. |
+| `timeout_minutes` | The time limit, 1 to 240. The default is 30. |
+
+The result goes in the same place as the other fast checks, and a failure is run again on the base branch. These are reported as "not run", never as a failure of the pull request: Sandbox not set up, a job that could not start or ran out of time, and a pull request that changes `.github/` or `.actrc`. Miu does not run a workflow a pull request has edited, because the workflow decides what runs on the server. Steps that look like a deploy or a publish are skipped. A workflow is refused, and reported as not run, if the job (or a job it needs) does not name `ubuntu-latest` or `ubuntu-22.04` in `runs-on` directly, or if its job containers or services mount folders, set Docker options other than `--health-*`, or call a reusable workflow, if the job needs another job and either one has an `if`, or if `.github` holds a symbolic link. The workflow runs on its own: Miu does not start a Sandbox WordPress site for it, because that would run the repository's own Docker setup with the server's Docker access.
+
 ## A plugin and its add-on
 
 Give the add-on its own profile with `"role": "addon"`, and point each profile at the other with `sibling`:
@@ -82,3 +109,18 @@ These files sit beside the profiles and hold what the repositories share.
 | `reset_dirs`, `reset_upload_prefix` | What your plugin writes under `wp-content` and `wp-content/uploads`. A site reset removes them. |
 
 `project.md` holds your product's notes, added to the end of the agent's instructions: what each combo is, the plugin's wp-cli commands, and the business rules every pull request must follow. [examples/project.md](examples/project.md) is a starting point.
+
+## Private dependencies in Sandbox CI
+
+A profile can name up to four repositories in `repos` on a `pr_ci` entry or
+a `fast_checks[].sandbox_ci` block. Use repositories owned by the same
+GitHub account as the pull request's repository. Sandbox CI jobs with no grant get no extra access. Forks and Dependabot
+PRs cannot use this grant. The installer's Composer mirror list applies to
+every build that runs as Miu on that server.
+
+Miu gives the job a copy for each configured deploy-key repository. The job
+can read these copies through Git, including for Composer. Other listed
+repositories get a single GitHub App token with read-only contents access.
+The job can read the token, so grant repositories only within the same trust
+boundary. Miu attempts to revoke the token when the job ends. GitHub expires
+it within an hour. Long jobs must finish any authenticated fetch within that hour.
