@@ -10,6 +10,7 @@
 #   --ref REF       the branch or tag of Miu to install (default: main)
 #   --repo URL      where to get Miu (default: https://github.com/akashmdiu/miu)
 #   --user NAME     the account Miu runs as (default: miu; an existing one is kept)
+#   --stack-user NAME   the Sandbox account that provisions PR test stacks
 #   --agent-user NAME  the account the AI agent runs as (default: miu-agent)
 #   --no-agent-user run the AI agent as Miu's own account (not recommended)
 #
@@ -31,6 +32,7 @@ AGENT_USER_ON=1
 NODE_MAJOR=24
 MIU_USER=miu
 AGENT_USER=miu-agent
+STACK_USER=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -39,6 +41,7 @@ while [ $# -gt 0 ]; do
     --repo) MIU_REPO="${2:-}"; shift 2 ;;
     --user) MIU_USER="${2:-}"; shift 2 ;;
     --agent-user) AGENT_USER="${2:-}"; shift 2 ;;
+    --stack-user) STACK_USER="${2:-}"; shift 2 ;;
     --no-agent-user) AGENT_USER_ON=0; shift ;;
     -h|--help) sed -n '2,23p' "$0" 2>/dev/null || true; exit 0 ;;
     *) echo "Unknown option: $1 (see --help)" >&2; exit 2 ;;
@@ -272,6 +275,24 @@ if [ -n "$DOMAIN" ]; then
   setenv MIU_PUBLIC_URL "https://$DOMAIN"
   # Behind the proxy every request comes from 127.0.0.1: require sign-in from the start.
   setenv MIU_AUTH github
+fi
+
+# An earlier install records this account in a root-owned file.
+[ -n "$STACK_USER" ] || STACK_USER=$(cat "$LIB/stack-user" 2>/dev/null || true)
+if [ -n "$STACK_USER" ]; then
+  [ "$AGENT_USER_ON" = 1 ] || die "--stack-user requires a separate QA agent account"
+  [[ "$STACK_USER" =~ ^[a-z_][a-z0-9_-]{0,30}$ ]] || die "--stack-user takes a Linux account name"
+  [ "$STACK_USER" != "$MIU_USER" ] && [ "$STACK_USER" != "$AGENT_USER" ] || die "--stack-user must be a separate Sandbox account"
+  STACK_UID=$(id -u "$STACK_USER" 2>/dev/null) || die "--stack-user must be an existing Linux account"
+  [ "$STACK_UID" != 0 ] || die "--stack-user must be a non-root account"
+  install -d -m 0755 "$LIB"
+  printf '%s\n' "$STACK_USER" > "$LIB/stack-user"
+  install -o root -g root -m 0755 "$APP/bin/miu-pr-stack" "$LIB/pr-stack"
+  printf '%s ALL=(%s) NOPASSWD: %s/pr-stack\n' "$MIU_USER" "$STACK_USER" "$LIB" > /etc/sudoers.d/miu-pr-stacks.tmp
+  visudo -cqf /etc/sudoers.d/miu-pr-stacks.tmp || die "the PR stack sudo rule did not validate"
+  chmod 0440 /etc/sudoers.d/miu-pr-stacks.tmp
+  mv /etc/sudoers.d/miu-pr-stacks.tmp /etc/sudoers.d/miu-pr-stacks
+  setenv MIU_STACK_USER "$STACK_USER"
 fi
 
 # The unit below loads the key itself; an older drop-in that did would load it twice.

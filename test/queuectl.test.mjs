@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { modeOf, seedBaseline, queueOrigin, holdReason, nextIndex, pick, dismissal, labelDismissed, labelOf, labelGone, takeNext, pairCandidates, pairCovered } from '../lib/queuectl.mjs';
+import { modeOf, seedBaseline, queueOrigin, holdReason, nextIndex, pick, dismissal, labelDismissed, labelOf, labelGone, takeNext, pairCandidates, pairCovered, stackKeys, stackWaited, requeueWaited, stackHold, stackComing, STACK_HOLD_MS } from '../lib/queuectl.mjs';
 
 const auto = { mode: 'auto', paused: false };
 const manual = { mode: 'manual', paused: false };
@@ -226,4 +226,121 @@ test('a failing pair check starts the entry, as an unreadable label does', async
   const line = [{ repo: 'o/free', pr: 896, by: 'person', at: 1000 }];
   const took = await takeNext(line, st, { readPr: async () => null, asks, covered: async () => { throw new Error('GitHub down'); } });
   assert.equal(took.next.pr, 896);
+});
+
+test('a stack goes to the live run, its pair and what a person queued', () => {
+  const queue = [
+    { repo: 'a/free', pr: 1, by: 'person', why: 'asked from the dashboard' },
+    { repo: 'a/free', pr: 2, by: 'auto', why: 'new commits' },
+    { repo: 'a/pro', pr: 3, by: 'github', why: 'labelled Needs Testing', label: 'Needs Testing' },
+    { repo: 'a/hub', pr: 4, by: 'github', why: '/miu from x' },
+  ];
+  // The terminal and the dashboard's Start pick the entry, which makes it a person's.
+  pick(queue, [{ repo: 'a/free', pr: 5 }]);
+  const keys = stackKeys(queue, ['a/free#9', 'a/pro#10']);
+  assert.deepEqual([...keys].sort(), ['a/free#1', 'a/free#5', 'a/free#9', 'a/pro#10']);
+});
+
+test('auto-queued entries waiting for a person get no stack', () => {
+  const queue = Array.from({ length: 24 }, (_, i) => ({ repo: 'a/free', pr: 100 + i, by: 'auto', why: 'new commits' }));
+  assert.equal(stackKeys(queue, []).size, 0, 'no live run, nothing a person asked for: no stacks');
+  assert.deepEqual([...stackKeys(queue, ['a/free#100'])], ['a/free#100'], 'only the live run, even when it is also in the line');
+});
+
+test('a run that waited for its test stack is found by the stack name it waited for', () => {
+  assert.deepEqual(stackWaited(['The pr Hub stack pr-hub-276 is not ready: no test stack: Being removed: 48 hours after the verdict with no new commits.']), ['pr-hub-276']);
+  assert.deepEqual(stackWaited(['rexenv is not ready: x', 'The dev Hub stack pr-hub-base is not ready: building']), ['pr-hub-base']);
+  assert.deepEqual(stackWaited(['The pr Hub stack pr-hub-276 is not ready: x', 'The dev Hub stack pr-hub-base is not ready: y']), ['pr-hub-276', 'pr-hub-base'], 'both sides');
+  assert.deepEqual(stackWaited(['rexenv is not ready: x']), []);
+  assert.deepEqual(stackWaited(undefined), []);
+});
+
+// 2026-11-22: #696 went into waiting on pr-hub-276 and exited; the dashboard
+// took that as a free slot and started #276, a person's later entry.
+test('a waiting run keeps its turn: it goes first and nothing else starts while its stack comes', () => {
+  const t = Date.UTC(2026, 10, 22, 9, 25);
+  const queue = [{ repo: 'WPDevelopers/xspeed-hub', pr: 276, by: 'person' }];
+  requeueWaited(queue, { repo: 'WPDevelopers/xspeed', pr: 696, by: 'person' }, 'pr-hub-276', t);
+  assert.deepEqual(queue.map((q) => q.pr), [696, 276]);
+  assert.equal(nextIndex(queue, auto), 0, 'once it may start, the waited run starts first');
+  const stack = { name: 'pr-hub-276', state: 'adding' };
+  const of = (name) => (name === stack.name ? stack : null);
+  assert.match(stackHold(queue, of, t + 60_000), /696 keeps its turn/);
+  stack.state = 'following'; stack.applied = false;
+  assert.match(stackHold(queue, of, t + 120_000) ?? '', /keeps its turn/, 'still building');
+  // Its stack is wanted while it waits, even if Miu queued it by itself.
+  queue[0].by = 'auto';
+  assert.ok(stackKeys(queue).has('WPDevelopers/xspeed#696'));
+  stack.applied = true;
+  assert.equal(stackHold(queue, of, t + 180_000), null, 'ready: the hold ends');
+  assert.equal(queue[0].stackWait, undefined, 'and its mark goes');
+  assert.ok(!stackKeys(queue).has('WPDevelopers/xspeed#696'), 'an auto entry no longer pins a stack once its hold ends');
+});
+
+test('a hold ends when the stack cannot come, or after an hour', () => {
+  const t = Date.UTC(2026, 10, 22, 9, 25);
+  for (const s of [null, { state: 'refused' }, { state: 'failed' }, { state: 'following', applied: false, failed: true }]) {
+    const q = [];
+    requeueWaited(q, { repo: 'a/b', pr: 1 }, 'pr-hub-1', t);
+    assert.equal(stackHold(q, () => s, t + 1000), null, JSON.stringify(s));
+  }
+  const q = [];
+  requeueWaited(q, { repo: 'a/b', pr: 1 }, 'pr-hub-1', t);
+  assert.ok(stackHold(q, () => ({ state: 'adding' }), t + STACK_HOLD_MS - 1));
+  assert.equal(stackHold(q, () => ({ state: 'adding' }), t + STACK_HOLD_MS), null);
+});
+
+test('requeueing moves an entry already in line instead of adding a second', () => {
+  const queue = [{ repo: 'a/b', pr: 2 }, { repo: 'a/b', pr: 1, why: 'x', held: true }];
+  requeueWaited(queue, { repo: 'a/b', pr: 1 }, 'pr-hub-1', 0);
+  assert.deepEqual(queue.map((q) => q.pr), [1, 2]);
+  assert.equal(queue[0].why, 'x');
+  assert.equal(queue[0].held, false);
+});
+
+// Sol review 2026-11-22: a stack that never comes must not hold the line for
+// ever, by an hour granted again on each retry or by retries with no hold.
+test('the hour counts from the first wait: a run that waits again after it goes to the back', () => {
+  const t = 0;
+  const adding = () => ({ state: 'adding' });
+  const queue = [{ repo: 'a/b', pr: 2 }];
+  const first = requeueWaited(queue, { repo: 'a/b', pr: 1 }, ['pr-hub-1'], t, adding);
+  assert.equal(first.deferred, false);
+  assert.equal(stackHold(queue, adding, t + STACK_HOLD_MS), null, 'the hour is up');
+  // It starts again (the pump keeps waitedSince on the entry it starts from) and waits again.
+  const { stackWait, ...entry } = queue.shift();
+  const again = requeueWaited(queue, entry, ['pr-hub-1'], t + STACK_HOLD_MS + 1000, adding);
+  assert.equal(again.deferred, true);
+  assert.deepEqual(queue.map((q) => q.pr), [2, 1], 'the next PR starts');
+  assert.equal(queue[1].stackWait, undefined);
+  assert.equal(queue[1].waitedSince, undefined, 'its next turn may wait an hour again');
+});
+
+test('a run whose stack cannot come goes to the back instead of holding the line', () => {
+  for (const s of [null, { state: 'refused' }, { state: 'failed' }, { state: 'following', applied: false, failed: true }]) {
+    const queue = [{ repo: 'a/b', pr: 2 }];
+    const r = requeueWaited(queue, { repo: 'a/b', pr: 1 }, ['pr-hub-1'], 0, () => s);
+    assert.equal(r.deferred, true, JSON.stringify(s));
+    assert.deepEqual(queue.map((q) => q.pr), [2, 1]);
+    assert.equal(stackHold(queue, () => s, 1), null);
+  }
+});
+
+test('the hold lasts until every stack the run waited for is ready, at the head it was asked for', () => {
+  const st = { 'pr-hub-1': { state: 'following', applied: true, head: 'b', appliedHead: 'a' }, 'pr-hub-base': { state: 'adding' } };
+  const of = (n) => st[n] ?? null;
+  const queue = [];
+  requeueWaited(queue, { repo: 'a/b', pr: 1 }, ['pr-hub-1', 'pr-hub-base'], 0, of);
+  assert.match(stackHold(queue, of, 1), /pr-hub-1 and pr-hub-base/, 'an older commit applied is not ready');
+  st['pr-hub-1'].appliedHead = 'b';
+  assert.match(stackHold(queue, of, 2), /pr-hub-base/, 'the dev stack still builds');
+  st['pr-hub-base'] = { state: 'following', applied: true, head: null, appliedHead: null };
+  assert.equal(stackHold(queue, of, 3), null);
+  assert.equal(stackComing({ state: 'following', applied: true }), false);
+  assert.equal(stackComing({ state: 'removed' }), false);
+});
+
+test('an old mark with one name still holds', () => {
+  const queue = [{ repo: 'a/b', pr: 1, stackWait: { name: 'pr-hub-1', until: 10 } }];
+  assert.ok(stackHold(queue, () => ({ state: 'adding' }), 1));
 });
