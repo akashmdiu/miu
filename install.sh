@@ -158,8 +158,17 @@ git -C "$RELEASES/repo.git" remote remove origin 2>/dev/null || true
 git -C "$RELEASES/repo.git" remote add origin "$MIU_REPO"
 git -C "$RELEASES/repo.git" fetch -q --no-tags origin "+$MIU_REF:refs/miu-release/install"
 MIU_SHA=$(git -C "$RELEASES/repo.git" rev-parse --verify "refs/miu-release/install^{commit}")
-git -C "$RELEASES/repo.git" show "$MIU_SHA:bin/miu-release" > "$LIB/.miu-release.new" 2>/dev/null || die "$MIU_REF has no bin/miu-release: this installer needs a Miu with side-by-side releases"
-install -o root -g root -m 0755 "$LIB/.miu-release.new" "$LIB/miu-release" && rm -f "$LIB/.miu-release.new"
+install_release_tool() {
+  local repo=$RELEASES/repo.git
+  if [ -e "$LIB/ci-net" ] && ! git -C "$repo" cat-file -e "$MIU_SHA:bin/miu-ci-net" 2>/dev/null; then
+    [ -x "$LIB/miu-release" ] || die "CI isolation is installed but the release tool is missing"
+    say "Keeping the isolated release tool for $MIU_REF. CI is disabled on older releases."
+    return 0
+  fi
+  git -C "$repo" show "$MIU_SHA:bin/miu-release" > "$LIB/.miu-release.new" 2>/dev/null || die "$MIU_REF has no bin/miu-release: this installer needs a Miu with side-by-side releases"
+  install -o root -g root -m 0755 "$LIB/.miu-release.new" "$LIB/miu-release" && rm -f "$LIB/.miu-release.new"
+}
+install_release_tool
 # It also writes miu.service.d/20-miu-release.conf: MIU_RUNS and QA_CACHE_DIR
 # name the data by its real folders in $DATA, the same in every release.
 restore_miu_on_failure() {

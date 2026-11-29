@@ -142,8 +142,11 @@ bounded 300 tar -x -C "$root"
 # Miu's account runs pull request code in its fast checks, so it can call this
 # script with any tar. Before act sees the workflow, check what it asks of Docker.
 if [ -n "$(find "$root/.github" -type l -print -quit)" ]; then die "refused: a symbolic link under .github"; fi
-bounded 60 python3 -I - "$root/$workflow" "$job" <<'POLICY'
-import os, shlex, sys
+[ -z "${SUDO_USER:-}" ] || unset MIU_CI_ACTIONS_FILE
+[ ! -e "$HOME/.actrc" ] && [ ! -L "$HOME/.actrc" ] || die "refused: the Sandbox account has an .actrc that can override CI isolation"
+actions_file=${MIU_CI_ACTIONS_FILE:-/etc/miu/ci-actions}
+bounded 60 python3 -I - "$root/$workflow" "$job" "$actions_file" <<'POLICY'
+import os, re, shlex, stat, sys
 import yaml
 
 path = sys.argv[1]
@@ -200,6 +203,23 @@ for job_id, job in jobs.items():
         for service_id, service in services.items():
             check(f"service {service_id}", service)
 
+# A Dockerfile action builds outside the job network. Accept only immutable
+# remote actions that the server operator approved after checking their type.
+def action_allowlist():
+    try:
+        fd = os.open(sys.argv[3], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return set()
+    except OSError:
+        refuse("could not read the CI action allowlist")
+    with os.fdopen(fd, encoding="utf-8") as f:
+        mode = os.fstat(f.fileno())
+        if not stat.S_ISREG(mode.st_mode) or mode.st_uid != 0 or mode.st_mode & 0o022:
+            refuse("the CI action allowlist must be a root-owned file")
+        return {line.strip().lower() for line in f if line.strip() and not line.lstrip().startswith("#")}
+
+approved = None
+action_ref = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*@[0-9a-fA-F]{40}")
 # act skips a job on a label with no runner and exits 0, and quotes the label in
 # its log. The job that runs, and what it needs, must be on a label Sandbox maps.
 seen, todo = set(), [sys.argv[2]]
@@ -210,6 +230,25 @@ while todo:
     seen.add(job_id)
     if jobs[job_id].get("runs-on") not in ("ubuntu-latest", "ubuntu-22.04"):
         refuse(f"job {job_id} must run on ubuntu-latest or ubuntu-22.04")
+    if jobs[job_id].get("services"):
+        refuse(f"job {job_id} needs services outside the isolated CI network")
+    steps = jobs[job_id].get("steps")
+    if steps is not None and not isinstance(steps, list):
+        refuse(f"job {job_id} steps must be a list")
+    for step in steps or []:
+        if not isinstance(step, dict):
+            refuse(f"job {job_id} has an unreadable step")
+        if "uses" not in step:
+            continue
+        action = step["uses"]
+        if not isinstance(action, str) or not action_ref.fullmatch(action):
+            refuse(f"job {job_id} uses an action without an approved pinned ref")
+        if any(part in (".", "..") for part in action.split("@", 1)[0].split("/")):
+            refuse(f"job {job_id} uses an invalid action path")
+        if approved is None:
+            approved = action_allowlist()
+        if action.lower() not in approved:
+            refuse(f"job {job_id} uses an action outside the server's approved list")
     needs = jobs[job_id].get("needs") or []
     todo += [needs] if isinstance(needs, str) else [n for n in needs if isinstance(n, str)]
 # A job skipped by its condition leaves the success of the job it needs as the
@@ -229,6 +268,16 @@ done
 # could start a container that owns this server.
 mkdir "$config/act"
 echo '--container-daemon-socket=-' > "$config/act/actrc"
+[ -z "${SUDO_USER:-}" ] || unset MIU_CI_NET MIU_CI_NET_STAMP MIU_CI_NET_STAMP_OWNER
+net=${MIU_CI_NET:-miu-ci}
+net_stamp=${MIU_CI_NET_STAMP:-/run/miu-ci-net/ok}
+net_why="the CI network $net is not set up, so no job runs"
+[ -f "$net_stamp" ] && [ ! -L "$net_stamp" ] || die "refused: $net_why"
+meta=$(stat -c '%u %a' "$net_stamp") || die "refused: $net_why"
+[[ ${meta% *} == "${MIU_CI_NET_STAMP_OWNER:-0}" ]] && ! (( 8#${meta#* } & 8#022 )) || die "refused: $net_why (its stamp is not root's own)"
+net_id=$(bounded 30 docker network inspect -f '{{.Id}}' "$net" 2>/dev/null || true)
+[ -n "$net_id" ] && [ "$net_id" = "$(head -c 200 "$net_stamp")" ] || die "refused: $net_why (its stamp names another network)"
+printf '%s\n' "--network=$net" --no-cache-server >> "$config/act/actrc"
 export XDG_CONFIG_HOME="$config"
 
 # Workflows expect a git checkout, and an archive has none. Any .git that came

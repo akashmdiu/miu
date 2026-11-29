@@ -15,6 +15,10 @@ const hasYaml = spawnSync('python3', ['-c', 'import yaml']).status === 0;
 const needsYaml = { skip: hasYaml ? false : 'needs python3 with PyYAML' };
 const OK = 'jobs:\n  a:\n    runs-on: ubuntu-latest\n    steps: [{ run: id }]\n';
 const script = (file, body) => fs.writeFileSync(file, `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
+// Root's stamp for the CI network (bin/miu-ci-net), naming the network the stand-in docker reports.
+const NET_ID = 'f00dfeed'.repeat(8);
+const netStamp = (id = NET_ID, mode = 0o644) => { const f = path.join(fs.mkdtempSync(path.join(tmp, 'net-')), 'ok'); fs.writeFileSync(f, `${id}\n`); fs.chmodSync(f, mode); return f; };
+const netDocker = (body) => `if [ "$1 $2 $3 $4" = "network inspect -f {{.Id}}" ]; then [ "$5" = miu-ci ] && echo ${NET_ID}; exit 0; fi\n${body}`;
 const git = (dir, ...args) => spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' });
 
 // A pull request's checkout: one commit, plus a file that was never committed.
@@ -36,10 +40,10 @@ function server({ worker, home, docker = 'exit 0' }) {
   const bin = fs.mkdtempSync(path.join(tmp, 'bin-'));
   script(path.join(bin, 'sudo'), `printf '%s\\n' "$@" > "${bin}/sudo-argv"\nshift 4\nexec "$@"`);
   script(path.join(bin, 'timeout'), 'shift 3\nexec "$@"');
-  script(path.join(bin, 'docker'), docker);
+  script(path.join(bin, 'docker'), netDocker(docker));
   if (!hasYaml) script(path.join(bin, 'python3'), 'exit 0');
   return {
-    env: { ...process.env, HOME: home ?? tmp, PATH: `${bin}:${process.env.PATH}`, MIU_SANDBOX_USER: 'ubuntu', MIU_SANDBOX_WORKER: worker ?? WORKER, TMPDIR: fs.mkdtempSync(path.join(tmp, 'run-')), MIU_CI_SLOTS_DIR: fs.mkdtempSync(path.join(tmp, 'slots-')), MIU_CI_FREE_MEM_GB: '20', MIU_CI_FREE_CPUS: '8' },
+    env: { ...process.env, HOME: home ?? tmp, PATH: `${bin}:${process.env.PATH}`, MIU_SANDBOX_USER: 'ubuntu', MIU_SANDBOX_WORKER: worker ?? WORKER, TMPDIR: fs.mkdtempSync(path.join(tmp, 'run-')), MIU_CI_SLOTS_DIR: fs.mkdtempSync(path.join(tmp, 'slots-')), MIU_CI_FREE_MEM_GB: '20', MIU_CI_FREE_CPUS: '8', MIU_CI_NET_STAMP: netStamp(), MIU_CI_NET_STAMP_OWNER: String(process.getuid()) },
     sudoArgv: () => fs.readFileSync(path.join(bin, 'sudo-argv'), 'utf8').trim().split('\n'),
   };
 }
@@ -99,8 +103,38 @@ test('the worker runs the commit on this server and never asks for deploy steps'
 test('jobs do not get the Docker socket, and a committed .actrc is ignored', async () => {
   const sandbox = sandboxHome();
   await runSandboxCi(check, repo({ '.actrc': '--privileged\n' }), server({ home: sandbox.home }).env);
-  assert.equal(sandbox.read('actrc'), '--container-daemon-socket=-');
+  assert.match(sandbox.read('actrc'), /^--container-daemon-socket=-\n--network=miu-ci\n--no-cache-server$/);
   assert.doesNotMatch(sandbox.read('files'), /actrc/);
+});
+
+test('a job runs on the CI network only while root\'s stamp names it, and is not run otherwise', { skip: !hasYaml }, async () => {
+  const cases = [
+    ['no stamp', { MIU_CI_NET_STAMP: path.join(tmp, 'no-such-stamp') }, /refused: the CI network miu-ci is not set up/],
+    ['a stamp for another network', { MIU_CI_NET_STAMP: netStamp('0'.repeat(64)) }, /its stamp names another network/],
+    ['a stamp others can write', { MIU_CI_NET_STAMP: netStamp(NET_ID, 0o666) }, /its stamp is not root's own/],
+    ['a stamp of another account', { MIU_CI_NET_STAMP_OWNER: String(process.getuid() + 1) }, /its stamp is not root's own/],
+  ];
+  for (const [name, env, why] of cases) {
+    const sandbox = sandboxHome();
+    const r = await runSandboxCi(check, repo(), { ...server({ home: sandbox.home }).env, ...env });
+    assert.match(r.notRun ?? '', why, `${name}: ${JSON.stringify(r)}`);
+    assert.equal(fs.existsSync(path.join(sandbox.home, 'argv')), false, `${name}: Sandbox was not called`);
+  }
+  // A docker that has no such network: the stamp names nothing there.
+  const sandbox = sandboxHome();
+  const s = server({ home: sandbox.home });
+  const bin = s.env.PATH.split(':')[0];
+  script(path.join(bin, 'docker'), 'exit 0');
+  const r = await runSandboxCi(check, repo(), s.env);
+  assert.match(r.notRun ?? '', /its stamp names another network/, JSON.stringify(r));
+});
+
+test('a service job is refused when it cannot stay on the dedicated network', async () => {
+  const sandbox = sandboxHome();
+  const wf = 'jobs:\n  a:\n    runs-on: ubuntu-latest\n    services: {db: {image: postgres:16}}\n    steps: [{run: id}]\n';
+  const r = await runSandboxCi(check, repo({ '.github/workflows/test.yml': wf }), server({ home: sandbox.home }).env);
+  assert.match(r.notRun ?? '', /needs services outside the isolated CI network/);
+  assert.equal(fs.existsSync(path.join(sandbox.home, 'argv')), false);
 });
 
 test('every job container is capped and kept in miu-ci.slice', async () => {
@@ -170,7 +204,7 @@ test('a bigger pool allows more runs at once', async () => {
 });
 
 test('does not start when the server is short of memory or CPU', async () => {
-  for (const [free, why] of [[{ MIU_CI_FREE_MEM_GB: '5', MIU_CI_FREE_CPUS: '8' }, 'memory'], [{ MIU_CI_FREE_MEM_GB: '20', MIU_CI_FREE_CPUS: '2.5' }, 'CPU']]) {
+  for (const [free, why] of [[{ MIU_CI_FREE_MEM_GB: '5', MIU_CI_FREE_CPUS: '8', MIU_CI_NET_STAMP: netStamp(), MIU_CI_NET_STAMP_OWNER: String(process.getuid()) }, 'memory'], [{ MIU_CI_FREE_MEM_GB: '20', MIU_CI_FREE_CPUS: '2.5' }, 'CPU']]) {
     const sandbox = sandboxHome();
     const dir = fs.mkdtempSync(path.join(tmp, 'tmpdir-'));
     const r = await runSandboxCi(check, repo(), { ...server({ home: sandbox.home }).env, ...free, TMPDIR: dir, MIU_CI_SLOTS_DIR: path.join(dir, 'miu-sandbox-ci-slots') });
@@ -400,4 +434,26 @@ test('a pull request cannot choose what the server runs', () => {
   assert.equal(changesCiDefinition(['.github/actions/setup/action.yml']), true);
   assert.equal(changesCiDefinition(['.actrc']), true);
   assert.equal(changesCiDefinition(['src/a.php', 'docs/.github-notes.md']), false);
+});
+
+test('a local Docker action is refused before Sandbox runs', { skip: !hasYaml }, async () => {
+  const h = sandboxHome();
+  const workflow = 'jobs:\n  a:\n    runs-on: ubuntu-latest\n    steps: [{uses: "./.github/actions/build"}]\n';
+  const result = await runSandboxCi(check, repo({ '.github/workflows/test.yml': workflow }), server({ home: h.home }).env);
+  assert.match(result.notRun, /action without an approved pinned ref/);
+});
+
+test('a pinned remote action must be in the server-owned list', { skip: !hasYaml || process.getuid() !== 0 }, async () => {
+  const h = sandboxHome();
+  const s = server({ home: h.home });
+  const action = 'acme/approved@' + 'ab'.repeat(20);
+  const workflow = 'jobs:\n  a:\n    runs-on: ubuntu-latest\n    steps: [{uses: "' + action + '"}]\n';
+  const checkout = repo({ '.github/workflows/test.yml': workflow });
+  const file = path.join(tmp, 'allowed-actions');
+  fs.writeFileSync(file, '', { mode: 0o644 });
+  const env = { ...s.env, MIU_CI_ACTIONS_FILE: file };
+  assert.match((await runSandboxCi(check, checkout, env)).notRun, /outside the server's approved list/);
+  fs.writeFileSync(file, action + '\n');
+  const result = await runSandboxCi(check, checkout, env);
+  assert.equal(result.status, 0, result.notRun);
 });

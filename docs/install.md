@@ -55,6 +55,14 @@ sudo bash install.sh --sandbox-user ubuntu
 
 Workflow steps run the pull request's code in Docker containers on this server, without the Docker socket. Give a workflow only the CI secrets you would give that code: the `ci_secrets` in the Sandbox account's `sandbox.local.yml`. A workflow that needs a secret with no entry there is reported as not run.
 
+### CI network
+
+The installer starts `miu-ci-net.service` when Sandbox CI is enabled. It gives CI jobs a dedicated Docker bridge and blocks traffic from that bridge to the server and private addresses. Jobs can reach the public internet for dependencies. Miu skips a job when the bridge is unavailable or the workflow needs services that act would put on another network. Configure a DNS resolver reachable from the CI bridge. A resolver on a blocked private address cannot resolve names for these jobs.
+
+To use an external action, approve its full `owner/repo@40-character-commit` in the root-owned `/etc/miu/ci-actions` file, one per line. Review the action and its dependencies for Docker builds before approving it. Local actions, Docker image actions and mutable refs are refused. The Sandbox user's home must not contain an `.actrc`.
+
+Finish existing CI jobs before enabling network isolation. Rolling back to an older release keeps the network rules and disables CI until an isolated worker is installed.
+
 ## After the installer
 
 1. **Owner account.** Open the address and go to `/auth/setup`. Enter the setup code the installer printed. You can also read it with `sudo cat /home/miu/.config/miu/setup-code`.

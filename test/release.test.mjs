@@ -205,3 +205,40 @@ test('a release with the same miu-release deploys without handing on', linux, ()
   assert.doesNotMatch(r.stderr, /goes on with the deploy/);
   assert.equal(path.basename(fs.readlinkSync(s.app)), one);
 });
+
+test('CI network unit keeps its helper after a rollback to a release without it', linux, () => {
+  const s = server();
+  const old = s.commit('old');
+  assert.equal(s.run('deploy', old).status, 0);
+  fs.writeFileSync(path.join(s.src, 'bin/miu-ci-net'), '#!/usr/bin/env bash\necho net "$@"\n', { mode: 0o755 });
+  const legacy = path.join(s.lib, 'versions', old, 'sandbox-ci');
+  assert.ok(fs.existsSync(legacy));
+  const current = s.commit('network');
+  const deployed = s.run('deploy', current);
+  assert.equal(deployed.status, 0, deployed.stderr);
+  const helper = path.join(s.lib, 'ci-net');
+  assert.ok(fs.lstatSync(helper).isFile());
+  assert.match(fs.readFileSync(path.join(s.root, 'units/miu-ci-net.service'), 'utf8'), /^PartOf=docker\.service$/m);
+  assert.equal(s.run('rollback').status, 0);
+  assert.equal(path.basename(fs.readlinkSync(s.app)), old);
+  assert.equal(spawnSync(helper, ['up'], { encoding: 'utf8' }).stdout.trim(), 'net up');
+  assert.ok(!fs.existsSync(legacy));
+  assert.ok(!fs.existsSync(path.join(s.lib, 'sandbox-ci')), 'rollback disables CI on the older release');
+});
+
+test('the installer keeps the isolated release tool when installing an older ref', linux, () => {
+  const s = server();
+  fs.writeFileSync(path.join(s.src, 'bin/miu-release'), 'pre-isolation release tool\n');
+  const old = s.commit('old');
+  git(s.root, 'clone', '--bare', s.src, path.join(s.root, 'releases', 'repo.git'));
+  script(path.join(s.lib, 'miu-release'), 'echo isolated');
+  script(path.join(s.lib, 'ci-net'), 'exit 0');
+  const text = fs.readFileSync(new URL('../install.sh', import.meta.url), 'utf8');
+  const installTool = text.match(/^install_release_tool\(\) \{[\s\S]*?^\}/m)?.[0];
+  assert.ok(installTool, 'the installer defines the release-tool selection');
+  const result = spawnSync('bash', ['-ec', 'say() { :; }; die() { exit 2; };\n' + installTool + '\ninstall_release_tool'], {
+    env: { ...s.env, LIB: s.lib, RELEASES: s.env.MIU_RELEASES, MIU_SHA: old, MIU_REF: 'old' }, encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(spawnSync(path.join(s.lib, 'miu-release'), { encoding: 'utf8' }).stdout.trim(), 'isolated');
+});
