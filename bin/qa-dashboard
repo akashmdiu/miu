@@ -11,6 +11,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { screenshots, validate, loadLedger } from '../lib/report.mjs';
+import { readRunReport } from '../lib/run-report.mjs';
 import { withRex } from '../lib/rexmcp.mjs';
 import { postRun } from '../lib/postrun.mjs';
 import { qaSignals, prHistory, setLabelNames as setSignalLabels } from '../lib/prsignals.mjs';
@@ -864,7 +865,10 @@ function startRun({ repo, pr, model, dryRun, full, force, note, slack }) {
   if (slack) args.push('--slack');
   args.push('--labels', JSON.stringify(L()));
   if (getConfig().testConflicts) args.push('--test-conflicts');
-  const child = spawn(process.execPath, args, { cwd: ROOT, detached: true, stdio: ['ignore', out, out] });
+  const child = spawn(process.execPath, args, {
+    cwd: ROOT, env: { ...process.env, MIU_RUNS: RUNS, MIU_REPORT_LINKS: authCfg().required ? "1" : "0" }, detached: true,
+    stdio: ['ignore', out, out],
+  });
   child.on('error', (e) => console.error('could not start qa-run:', e.message));
   child.unref();
   return { name };
@@ -1484,6 +1488,16 @@ const server = http.createServer((req, res) => {
   if (req.method === 'GET' && url.pathname === '/api/me') return json({ auth: cfg.required, ready: cfg.ready, admin, role, user: me ? { id: me.id, login: me.github || me.email, name: me.name, avatar: me.avatar, email: me.email, github: me.github } : null });
   if (req.method === 'GET' && url.pathname === '/api/members') return json(users.list());
   if (req.method === 'GET') {
+    const report = url.pathname.match(/^\/reports\/([^/]+)$/);
+    if (report) {
+      if (!me) return deny('Sign in to read this report.');
+      const reportText = readRunReport(RUNS, report[1]);
+      if (reportText === null) { res.writeHead(404); return res.end(); }
+      res.writeHead(200, {
+        'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+      });
+      return res.end(reportText);
+    }
     if (url.pathname === '/') {
       // Scripts run only with this request's nonce; nothing may frame the page.
       const nonce = crypto.randomBytes(16).toString('base64');
