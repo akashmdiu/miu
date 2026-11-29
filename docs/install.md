@@ -69,6 +69,27 @@ When a QA run tests paired pull requests, the **CI** tab shows the jobs and logs
 
 After a restart, the next dashboard takes over CI jobs that the previous dashboard started. The jobs keep writing to their local logs and retain their original time limit.
 
+## Private Composer dependencies
+
+Every process running as Miu, including a QA build of a fork if the server
+accepts it, can read the listed repository copies. Enable this only on a server
+whose QA builds may read all listed repositories. The installer requires a
+separate QA agent account.
+
+1. Give each listed repository its own read-only GitHub deploy key. Store the
+   key under `/var/lib/miu-mirror/keys/` with mode `0600`, owned by
+   `miu-mirror`. This system account uses that directory and cannot sign in.
+2. Set up a root-owned `/etc/miu/ci-mirrors` file (mode `0644`). Each line
+   contains `owner/repo`, the key's absolute path, and its SHA256 fingerprint.
+   Pin GitHub's SSH host key in root-owned
+   `/usr/local/lib/miu/github-known-hosts`.
+3. Run the installer again to grant access to the listed repos. It installs one
+   sudo rule per repository. The QA build gets a temporary git bundle copy.
+
+The helper reports when it falls back to a copy after a fetch fails. It refuses
+copies more than 24 hours old. Miu removes the temporary Composer cache after
+the install. Run the installer again after adding a repository to the list.
+
 ## After the installer
 
 1. **Owner account.** Open the address and go to `/auth/setup`. Enter the setup code the installer printed. You can also read it with `sudo cat /home/miu/.config/miu/setup-code`.
@@ -79,6 +100,18 @@ After a restart, the next dashboard takes over CI jobs that the previous dashboa
 6. **Optional.** Set `CLOUDINARY_URL` under Settings so screenshots show inside the comment. To post the full report to agent-notes, set `AGENT_NOTES_TOKEN` and `AGENT_NOTES_MCP_URL` in `/home/miu/.config/miu/env`.
 
 Auto-test is on from the start, for pull requests opened or pushed after the install. Pull requests that already existed wait until you press **Test** on them. Posting to GitHub starts off: reports show only on the dashboard until you turn on posting under Settings. Read a few reports first, then turn it on.
+
+Use the queue controls on **Pull requests** to pause or resume starts. A running test keeps going. Miu starts automatic fixes only in Auto mode while the queue is unpaused. In **Manual** mode, new commits, request labels and `/miu retest` comments still add tests to the queue. Use **Start** on a queued pull request to run it. Hold keeps a request in place until you release it. Only an admin can switch modes on a dashboard that requires sign-in.
+
+On the server, run these commands from Miu's checkout as the account that runs the dashboard:
+
+```sh
+bin/miu-queue status
+bin/miu-queue manual
+bin/miu-queue start 'owner/repo#123'
+bin/miu-queue pause
+bin/miu-queue resume
+```
 
 ## Updating
 

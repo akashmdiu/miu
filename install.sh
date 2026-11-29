@@ -336,6 +336,36 @@ EOF
   sudo -u "$SANDBOX_USER" -H sh -c 'command -v act' >/dev/null || say "act is not installed for $SANDBOX_USER; CI workflows will report \"not run\" until it is."
 fi
 
+# The repository allowlist enables private Composer builds.
+if [ -f "$APP/bin/miu-ci-mirror" ] && { [ -e "$ETC/ci-mirrors" ] || [ -L "$ETC/ci-mirrors" ]; }; then
+  [ "$AGENT_USER_ON" = 1 ] || die "Private dependencies require a separate QA agent account"
+  [ -f "$ETC/ci-mirrors" ] || die "$ETC/ci-mirrors must be a regular file"
+  MIRROR_USER=miu-mirror
+  id "$MIRROR_USER" >/dev/null 2>&1 || useradd --system --user-group --home-dir /var/lib/miu-mirror --shell /usr/sbin/nologin "$MIRROR_USER"
+  # An account made some other way may have a shell, groups (docker) or another home.
+  [ "$(getent passwd "$MIRROR_USER" | cut -d: -f6,7)" = "/var/lib/miu-mirror:/usr/sbin/nologin" ] || die "$MIRROR_USER exists with another home or a login shell; fix or remove it first"
+  [ "$(id -Gn "$MIRROR_USER")" = "$MIRROR_USER" ] && [ "$(id -u "$MIRROR_USER")" -ne 0 ] && [ "$(id -g "$MIRROR_USER")" -ne 0 ] \
+    && [ "$(getent group "$MIRROR_USER" | cut -d: -f3)" = "$(id -g "$MIRROR_USER")" ] \
+    && [ "$(getent passwd | awk -F: -v g="$(id -g "$MIRROR_USER")" '$4 == g' | wc -l)" = 1 ] || die "$MIRROR_USER must be an ordinary account in its own group only (it is in: $(id -Gn "$MIRROR_USER")); it must hold nothing else"
+  install -d -o "$MIRROR_USER" -g "$MIRROR_USER" -m 0700 /var/lib/miu-mirror /var/lib/miu-mirror/keys /var/lib/miu-mirror/mirrors
+  install -o root -g root -m 0755 "$APP/bin/miu-ci-mirror" "$LIB/ci-mirror"
+  {
+    echo "# $MIU_USER may fetch each repository $ETC/ci-mirrors lists, as $MIRROR_USER, and nothing else."
+    if [ -f "$ETC/ci-mirrors" ]; then
+      [[ ! -L "$ETC/ci-mirrors" && $(stat -c '%u %a' "$ETC/ci-mirrors") =~ ^0\ [0-7][0145][45]$ ]] || die "$ETC/ci-mirrors must be root's own file, mode 644"
+      while read -r r _ || [ -n "$r" ]; do
+        [[ -z $r || $r == \#* ]] && continue
+        [[ $r =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ && $r != */-* && $r != */. && $r != */.. ]] || die "$ETC/ci-mirrors: not a repository name: $r"
+        echo "$MIU_USER ALL=($MIRROR_USER) NOPASSWD: $LIB/ci-mirror $r"
+      done < "$ETC/ci-mirrors"
+    fi
+  } > /etc/sudoers.d/miu-ci-mirror.tmp
+  visudo -cqf /etc/sudoers.d/miu-ci-mirror.tmp || die "the deploy-key sudoers rules did not validate"
+  chmod 0440 /etc/sudoers.d/miu-ci-mirror.tmp && mv /etc/sudoers.d/miu-ci-mirror.tmp /etc/sudoers.d/miu-ci-mirror
+  setenv MIU_CI_MIRROR_USER "$MIRROR_USER"
+  setenv MIU_CI_MIRROR_HELPER "$LIB/ci-mirror"
+fi
+
 # The unit below loads the key itself; an older drop-in that did would load it twice.
 rm -f /etc/systemd/system/miu.service.d/secrets.conf
 cat > /etc/systemd/system/miu.service <<EOF

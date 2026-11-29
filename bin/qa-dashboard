@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync, execFile } from 'node:child_process';
+import { sweepMirrorCopies } from '../lib/ci-mirrors.mjs';
 import { screenshots, validate, loadLedger } from '../lib/report.mjs';
 import { withRex } from '../lib/rexmcp.mjs';
 import { postRun } from '../lib/postrun.mjs';
@@ -627,11 +628,12 @@ async function prepareNow(repo, pr, sha) {
   return { gitDir: bare, sha, runSha, runRef, workflows, workflowsFrom, changesCi: false, base, changed };
 }
 fs.mkdirSync(RUNS, { recursive: true });
+try { sweepMirrorCopies(); } catch (e) { console.error('Could not remove old Composer dependency copies:', e.message); }
 const ci = createCi({
   dir: CI_DIR, prepare: ciPrepare, parallel: ciParallel, isPaused: () => queueState().paused, scrub: ciScrub,
   coveredBy: (repo) => profiles().find((p) => p.repo === repo)?.fast_checks ?? [],
   prCiFor: (repo) => profiles().find((p) => p.repo === repo)?.pr_ci,
-  runJob: (check, gitDir, sha, { onStart, spool }) => runSandboxCi(check, gitDir, process.env, { ref: sha, onStart, spool }),
+  runJob: (check, gitDir, sha, { onStart, spool, repo }) => runSandboxCi(check, gitDir, process.env, { ref: sha, onStart, spool, repo }),
   adoptJob: adoptSandboxCi,
   log: (m) => console.log(m),
 });

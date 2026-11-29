@@ -109,3 +109,18 @@ These files sit beside the profiles and hold what the repositories share.
 | `reset_dirs`, `reset_upload_prefix` | What your plugin writes under `wp-content` and `wp-content/uploads`. A site reset removes them. |
 
 `project.md` holds your product's notes, added to the end of the agent's instructions: what each combo is, the plugin's wp-cli commands, and the business rules every pull request must follow. [examples/project.md](examples/project.md) is a starting point.
+
+## Private dependencies in Sandbox CI
+
+A profile can name up to four repositories in `repos` on a `pr_ci` entry or
+a `fast_checks[].sandbox_ci` block. Use repositories owned by the same
+GitHub account as the pull request's repository. Sandbox CI jobs with no grant get no extra access. Forks and Dependabot
+PRs cannot use this grant. The installer's Composer mirror list applies to
+every build that runs as Miu on that server.
+
+Miu gives the job a copy for each configured deploy-key repository. The job
+can read these copies through Git, including for Composer. Other listed
+repositories get a single GitHub App token with read-only contents access.
+The job can read the token, so grant repositories only within the same trust
+boundary. Miu attempts to revoke the token when the job ends. GitHub expires
+it within an hour. Long jobs must finish any authenticated fetch within that hour.

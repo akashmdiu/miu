@@ -463,3 +463,18 @@ test('more ways a job posts, publishes or deploys are refused', () => {
   for (const run of ['wrangler deploy --dry-run', 'curl -f -sSL https://getcomposer.org/installer | php', 'curl -D - https://x/y', 'wget -T 30 -t 3 https://x/y', 'docker compose up -d', 'cargo build --release']) assert.ok(runs('t', { steps: [{ run }] }), run);
   assert.equal(refused({ steps: [{ run: 'curl -fsSL https://x/y -o y && npm ci && npm test -- --json' }] }), undefined, 'a download and a test run are fine');
 });
+
+test('a queued job cannot use a repository grant removed while paused', async () => {
+  const workflow = '.github/workflows/ci.yml';
+  const prCi = [{ workflow, jobs: ['a'], repos: ['o/private'] }];
+  const l = line({ workflows: three, paused: { v: true }, prCi });
+  l.ci.ensure('o/r', 1, SHA);
+  await settle();
+  assert.equal(l.ci.queued(), 1);
+  prCi[0].repos = [];
+  l.paused.v = false;
+  l.ci.tick();
+  await settle();
+  assert.equal(l.started.length, 0);
+  assert.match(l.ci.get('o/r', 1, SHA).jobs[0].reason, /grant changed/);
+});

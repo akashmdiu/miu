@@ -41,6 +41,7 @@ function server({ worker, home, docker = 'exit 0' }) {
   script(path.join(bin, 'sudo'), `printf '%s\\n' "$@" > "${bin}/sudo-argv"\nshift 4\nexec "$@"`);
   script(path.join(bin, 'timeout'), 'shift 3\nexec "$@"');
   script(path.join(bin, 'docker'), netDocker(docker));
+  script(path.join(bin, 'curl'), 'cat >/dev/null');
   if (!hasYaml) script(path.join(bin, 'python3'), 'exit 0');
   return {
     env: { ...process.env, HOME: home ?? tmp, PATH: `${bin}:${process.env.PATH}`, MIU_SANDBOX_USER: 'ubuntu', MIU_SANDBOX_WORKER: worker ?? WORKER, TMPDIR: fs.mkdtempSync(path.join(tmp, 'run-')), MIU_CI_SLOTS_DIR: fs.mkdtempSync(path.join(tmp, 'slots-')), MIU_CI_FREE_MEM_GB: '20', MIU_CI_FREE_CPUS: '8', MIU_CI_NET_STAMP: netStamp(), MIU_CI_NET_STAMP_OWNER: String(process.getuid()) },
@@ -63,7 +64,7 @@ function sandboxHome({ stdout = '{"ok":true,"cells":[{"label":"a","status":"pass
   const home = fs.mkdtempSync(path.join(tmp, 'home-'));
   const sb = path.join(home, 'sandbox/sb-src/sb');
   fs.mkdirSync(path.dirname(sb), { recursive: true });
-  script(sb, `if [ "$2" = plan ]; then echo '${plan}'; exit 0; fi\nprintf '%s\\n' "$@" > "${home}/argv"\nproject="$6"\necho "$project" > "${home}/project"\nfind "$project" -path "$project/.git" -prune -o -type f -print | sed "s#^$project/##" | LC_ALL=C sort > "${home}/files"\ngit -C "$project" rev-parse --is-inside-work-tree > "${home}/git"\ncat "$XDG_CONFIG_HOME/act/actrc" > "${home}/actrc"\necho '${stdout}'`);
+  script(sb, `if [ "$2" = plan ]; then echo '${plan}'; exit 0; fi\nprintf '%s\\n' "$@" > "${home}/argv"\nproject="$6"\necho "$project" > "${home}/project"\nfind "$project" -path "$project/.git" -prune -o -type f -print | sed "s#^$project/##" | LC_ALL=C sort > "${home}/files"\ngit -C "$project" rev-parse --is-inside-work-tree > "${home}/git"\ncat "$XDG_CONFIG_HOME/act/actrc" > "${home}/actrc"\nif [[ "$*" == *--secrets-stdin* ]]; then cat > "${home}/secrets"; fi\nif [ -f "$project/.env" ]; then cp "$project/.env" "${home}/dotenv"; fi\necho '${stdout}'`);
   return { home, read: (f) => fs.readFileSync(path.join(home, f), 'utf8').trim() };
 }
 
@@ -436,6 +437,56 @@ test('a pull request cannot choose what the server runs', () => {
   assert.equal(changesCiDefinition(['src/a.php', 'docs/.github-notes.md']), false);
 });
 
+test('CI mints only the configured read-only repository grant and revokes it', needsYaml, async () => {
+  const h = sandboxHome();
+  const s = server({ home: h.home });
+  const token = 'ghs_' + 'test0'.repeat(8);
+  const calls = [];
+  const access = { ...check, sandbox_ci: { ...check.sandbox_ci, repos: ['Acme/private-lib'] } };
+  const result = await runSandboxCi(access, repo(), s.env, {
+    repo: 'acme/main',
+    mint: async (...args) => { calls.push(['mint', ...args]); return token; },
+    revoke: async (value) => { calls.push(['revoke', value]); },
+  });
+  assert.equal(result.status, 0, result.notRun);
+  assert.deepEqual(calls, [['mint', 'acme', ['private-lib']], ['revoke', token]]);
+  assert.equal(h.read('secrets'), 'GITHUB_TOKEN=' + token);
+  assert.ok(!s.sudoArgv().includes(token), 'the token is passed on stdin');
+});
+
+test('CI refuses a grant to another owner before starting a worker', async () => {
+  const s = fakeWorker({});
+  const access = { ...check, sandbox_ci: { ...check.sandbox_ci, repos: ['other/private-lib'] } };
+  const result = await runSandboxCi(access, repo(), s.env, {
+    repo: 'acme/main',
+    mint: async () => { assert.fail('no token is minted'); },
+  });
+  assert.match(result.notRun, /owner/);
+  assert.equal(s.ran(), false);
+});
+
+test('a deploy-key grant supplies a temporary mirror and mints no token', needsYaml, async () => {
+  const h = sandboxHome();
+  const s = server({ home: h.home });
+  const source = 'git@github.com:ACME/Private-lib';
+  const fixture = repo({ 'composer.lock': JSON.stringify({ packages: [{ source: { url: source }, dist: { type: 'zip' } }] }) });
+  const helper = path.join(tmp, 'ci-mirror');
+  script(helper, 'git -C "' + fixture + '" bundle create --quiet - HEAD');
+  const list = path.join(tmp, 'ci-mirrors');
+  fs.writeFileSync(list, 'Acme/private-lib\n');
+  const env = { ...s.env, MIU_CI_MIRROR_USER: 'mirror', MIU_CI_MIRROR_HELPER: helper, MIU_CI_MIRRORS_CONF: list };
+  const access = { ...check, sandbox_ci: { ...check.sandbox_ci, repos: ['acme/private-lib'] } };
+  const result = await runSandboxCi(access, fixture, env, {
+    repo: 'acme/main',
+    mint: async () => { assert.fail('a mirrored repo does not need an App token'); },
+  });
+  assert.equal(result.status, 0, result.notRun);
+  assert.ok(h.read('dotenv').includes('=' + source + '\n'), 'the lock URL keeps its case and suffix');
+  assert.match(h.read('dotenv'), /GIT_CONFIG_KEY_0=url\..*\.miu-ci\/mirrors\/acme\/private-lib\.git\.insteadOf/);
+  assert.match(h.read('files'), /\.miu-ci\/mirrors\/acme\/private-lib\.git\/HEAD/);
+  assert.equal(git(fixture, 'status', '--porcelain').stdout.trim(), '?? untracked.txt');
+});
+
 test('a local Docker action is refused before Sandbox runs', { skip: !hasYaml }, async () => {
   const h = sandboxHome();
   const workflow = 'jobs:\n  a:\n    runs-on: ubuntu-latest\n    steps: [{uses: "./.github/actions/build"}]\n';
@@ -456,4 +507,20 @@ test('a pinned remote action must be in the server-owned list', { skip: !hasYaml
   fs.writeFileSync(file, action + '\n');
   const result = await runSandboxCi(check, checkout, env);
   assert.equal(result.status, 0, result.notRun);
+});
+
+test('a deploy-key failure stops before minting or starting a worker', async () => {
+  const s = fakeWorker({});
+  const helper = path.join(tmp, 'broken-mirror');
+  script(helper, 'exit 3');
+  const list = path.join(tmp, 'broken-ci-mirrors');
+  fs.writeFileSync(list, 'Acme/private-lib\n');
+  const env = { ...s.env, MIU_CI_MIRROR_USER: 'mirror', MIU_CI_MIRROR_HELPER: helper, MIU_CI_MIRRORS_CONF: list };
+  const access = { ...check, sandbox_ci: { ...check.sandbox_ci, repos: ['acme/private-lib'] } };
+  const result = await runSandboxCi(access, repo(), env, {
+    repo: 'acme/main',
+    mint: async () => { assert.fail('do not mint after the mirror fails'); },
+  });
+  assert.match(result.notRun, /could not get Acme\/private-lib with the server's deploy key/);
+  assert.equal(s.ran(), false);
 });

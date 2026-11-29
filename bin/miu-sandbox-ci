@@ -16,6 +16,12 @@ die() { echo "$*" >&2; exit 2; }
 [ $# -ge 4 ] || die "usage: sandbox-ci <workflow> <event> <timeout-seconds> <job> [matrix-key=value...]"
 workflow=$1 event=$2 seconds=$3 job=$4
 shift 4
+access=0
+if (( $# )) && [ "${!#}" = --miu-access ]; then
+  access=1
+  args=("$@")
+  set -- "${args[@]:0:$#-1}"
+fi
 
 [[ $workflow =~ ^\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml$ ]] || die "not a workflow path: $workflow"
 [[ $event =~ ^[a-z_]{1,64}$ ]] || die "not an event name: $event"
@@ -26,6 +32,26 @@ for pair in "$@"; do
   [[ $pair =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*=[A-Za-z0-9_.-]+$ ]] || die "not a matrix value: $pair"
   matrix_args+=(--matrix-filter "$pair")
 done
+
+token= mirrors=
+if [ "$access" = 1 ]; then
+  IFS=' ' read -r marker has_token mirrors extra || die "not run: missing CI access header"
+  [[ $marker = miu-access && $has_token =~ ^[01]$ && $mirrors =~ ^[a-zA-Z0-9_.,/-]{1,420}$ && -z $extra ]] || die "not run: invalid CI access header"
+  if [ "$has_token" = 1 ]; then
+    IFS= read -r line || die "not run: missing CI token"
+    [[ $line =~ ^GITHUB_TOKEN=(ghs_[A-Za-z0-9_]{20,4080})$ ]] || die "not run: invalid CI token"
+    token=${BASH_REMATCH[1]}
+    unset line
+  fi
+  [ "$mirrors" != - ] || mirrors=
+fi
+
+revoke_token() {
+  [ -n "$token" ] || return 0
+  printf 'header = "Authorization: Bearer %s"\n' "$token" |
+    timeout -k 5 30 curl -fsS -o /dev/null -X DELETE -K - https://api.github.com/installation/token >/dev/null 2>&1 || true
+}
+trap revoke_token EXIT
 
 sb="$HOME/sandbox/sb-src/sb"
 [ -x "$sb" ] || die "no Sandbox CLI at $sb"
@@ -124,6 +150,7 @@ except OSError:
 root=$(mktemp -d "${TMPDIR:-/tmp}/miu-ci.XXXXXX")
 config=$(mktemp -d "${TMPDIR:-/tmp}/miu-ci-config.XXXXXX")
 cleanup() {
+  revoke_token
   # A job stopped at its time limit leaves its containers behind.
   for id in $(bounded 30 docker ps -aq --filter name=act- 2>/dev/null || true); do
     if bounded 30 docker inspect -f '{{range .Mounts}}{{.Source}}{{"\n"}}{{end}}' "$id" 2>/dev/null | grep -qF "${root##*/}"; then
@@ -285,7 +312,77 @@ export XDG_CONFIG_HOME="$config"
 bounded 120 rm -rf "$root/.git"
 quiet_git() { bounded 120 git -C "$root" -c core.hooksPath=/dev/null -c user.name=miu -c user.email=miu@localhost "$@"; }
 quiet_git init -q
+# Repositories this server reads with a deploy key (/etc/miu/ci-mirrors). Miu
+# gets each one from bin/miu-ci-mirror, which runs as its own account and
+# alone holds the keys, and puts a bare copy of it in the tar at
+# .miu-ci/mirrors/<owner>/<name>.git. This script runs no git in those copies
+# and reads no key: it checks that they are plain files and folders, and gives
+# the job git config, through its .env, that reads each copy for the
+# repository's GitHub URLs. act gives the job the variables in .env (the base
+# branch's own, which Miu put in the run commit). Config through the
+# environment adds to the job's own instead of replacing it.
+if [ -n "$mirrors" ]; then
+  # Not part of the pull request: never committed, out of git status in the job.
+  echo /.miu-ci/ >> "$root/.git/info/exclude"
+  IFS=, read -r -a mirror_repos <<<"$mirrors"
+  [ ${#mirror_repos[@]} -le 4 ] || die "not run: more than 4 deploy-key repositories"
+  [ -d "$root/.miu-ci" ] && [ ! -L "$root/.miu-ci" ] || die "not run: Miu sent no plain deploy-key copies"
+  # find must read every folder: one it cannot list would hide what is in it,
+  # and keep the cleanup from removing it. chmod changes a folder before it
+  # reads it, and follows no link.
+  bounded 60 chmod -R u+rwX "$root/.miu-ci" 2>/dev/null || true
+  odd=$(find "$root/.miu-ci" \( -type l -o ! -type f ! -type d \) -print -quit) || die "refused: .miu-ci has a folder this account cannot read"
+  [ -z "$odd" ] || die "refused: a link or special file under .miu-ci"
+  mirror_config=()
+  for repo in "${mirror_repos[@]}"; do
+    [[ $repo =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ && $repo != */. && $repo != */.. && $repo != */-* ]] || die "not run: not a repository name: $repo"
+    copy=$root/.miu-ci/mirrors/${repo,,}.git
+    [ -d "$copy/objects" ] && [ -f "$copy/HEAD" ] || die "not run: Miu sent no copy of $repo"
+    # The job runs as root in its container, and the copy is this account's, hence safe.directory.
+    for u in "git@github.com:$repo.git" "ssh://git@github.com/$repo.git" "https://github.com/$repo.git"; do
+      mirror_config+=("url.$copy.insteadOf" "$u")
+    done
+    # Match the spelling and optional .git suffix used by the lock file.
+    if [ -f "$root/composer.lock" ] && [ ! -L "$root/composer.lock" ]; then
+      urls=$(bounded 15 python3 -I - "$root/composer.lock" "$repo" <<'LOCK_URLS'
+import json, re, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    lock = json.load(f)
+repo = sys.argv[2].lower()
+url_re = re.compile(r"(?:git@github\.com:|ssh://git@github\.com/|https://github\.com/)([a-z0-9_.-]+/[a-z0-9_.-]+?)(?:\.git)?/?", re.I)
+for pkg in [*lock.get("packages", []), *lock.get("packages-dev", [])]:
+    url = (pkg.get("source") or {}).get("url")
+    m = url_re.fullmatch(url) if isinstance(url, str) else None
+    if m and m[1].lower() == repo:
+        print(url)
+LOCK_URLS
+      ) || die "not run: could not read Composer's lock for the deploy-key copies"
+      while IFS= read -r url; do
+        [ -z "$url" ] || mirror_config+=("url.$copy.insteadOf" "$url")
+      done <<< "$urls"
+    fi
+    mirror_config+=(safe.directory "$copy")
+  done
+  if [ -e "$root/.env" ] && { [ ! -f "$root/.env" ] || [ ! -r "$root/.env" ]; }; then die "refused: .env is not readable"; fi
+  if [ -f "$root/.env" ] && grep -qE '^[[:space:]]*(export[[:space:]]+)?GIT_CONFIG_(COUNT|KEY_|VALUE_|PARAMETERS)' "$root/.env"; then
+    die "refused: the base branch's .env sets GIT_CONFIG_COUNT, _KEY_ or _VALUE_ variables, which Miu needs for a deploy-key repository"
+  fi
+  # First in .env: act reads a quoted value across lines, and an open quote
+  # can only take in what comes after it.
+  dotenv=$(mktemp "$root/.env.miu-ci.XXXXXX")
+  {
+    echo "GIT_CONFIG_COUNT=$(( ${#mirror_config[@]} / 2 ))"
+    for ((i = 0; i < ${#mirror_config[@]}; i += 2)); do
+      echo "GIT_CONFIG_KEY_$((i / 2))=${mirror_config[i]}"
+      echo "GIT_CONFIG_VALUE_$((i / 2))=${mirror_config[i + 1]}"
+    done
+    if [ -f "$root/.env" ]; then cat "$root/.env"; fi
+  } > "$dotenv"
+  mv -Tf "$dotenv" "$root/.env"
+fi
+
 quiet_git add -A
+[ -z "$mirrors" ] || quiet_git rm -r -q --cached --ignore-unmatch -- .miu-ci
 quiet_git commit -q --no-verify --no-gpg-sign --allow-empty -m "pull request"
 
 # One job and one matrix combination, so one act process. A job can write to the
@@ -306,6 +403,13 @@ if len(cells) != 1:
 # Every job container is capped and placed in miu-ci.slice (install.sh makes it),
 # so CI cannot crowd out what else runs on this server. A Sandbox too old for
 # --container-limit refuses the run, so CI never runs uncapped.
+run_ci() {
 bounded "$((seconds + 60))" "$sb" ci run "$root/$workflow" --local --project-dir "$root" --json \
   --event "$event" --timeout "$seconds" --runtime none --job "$job" ${matrix_args[@]+"${matrix_args[@]}"} \
-  --container-limit "memory=${run_mem_gb}g" --container-limit "cpus=${run_cpus}" --container-limit cgroup-parent=miu-ci.slice
+  --container-limit "memory=${run_mem_gb}g" --container-limit "cpus=${run_cpus}" --container-limit cgroup-parent=miu-ci.slice "$@"
+}
+if [ -n "$token" ]; then
+  printf 'GITHUB_TOKEN=%s\n' "$token" | run_ci --secrets-stdin
+else
+  run_ci </dev/null
+fi
