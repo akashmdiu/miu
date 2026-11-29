@@ -20,7 +20,9 @@
 #     `miu-agent` runs the AI agent and can read none of that
 #   - rexenv, headless, as `miu`, for the disposable WordPress sites
 #   - Node, the claude and codex CLIs and Chromium, in /opt/miu
-#   - Miu in /srv/miu, as the systemd service `miu`, on 127.0.0.1:4747
+#   - Miu in /srv/miu-releases/<commit>, /srv/miu a symlink to the current one
+#     (bin/miu-release), its data in /srv/miu-data, as the systemd service
+#     `miu`, on 127.0.0.1:4747
 #   - a key that seals Miu's stored tokens, kept as a systemd credential
 #
 # Running it again updates Miu and keeps its data, settings and sign-ins.
@@ -65,6 +67,8 @@ for u in "$MIU_USER" "$AGENT_USER" ${SANDBOX_USER:+"$SANDBOX_USER"}; do [[ "$u" 
 [ "$MIU_USER" != "$AGENT_USER" ] || die "--user and --agent-user must differ"
 
 APP=/srv/miu
+RELEASES=/srv/miu-releases
+DATA=/srv/miu-data
 OPT=/opt/miu
 ETC=/etc/miu
 LIB=/usr/local/lib/miu
@@ -145,26 +149,35 @@ systemctl enable --now rexenv-headless.service >/dev/null
 
 # --------------------------------------------------------------------- miu
 say "Installing Miu ($MIU_REF)"
-git config --system --add safe.directory "$APP" 2>/dev/null || true
-if [ ! -d "$APP/.git" ]; then
-  # A folder without git (Miu copied in by hand): adopt it in place, so its
-  # runs/ and .cache/ (ignored by git) stay where they are.
-  install -d -m 0755 "$APP"
-  git -C "$APP" init -q
-  git -C "$APP" remote add origin "$MIU_REPO"
-fi
-git -C "$APP" remote set-url origin "$MIU_REPO"
-git -C "$APP" fetch -q --depth 1 origin "$MIU_REF"
-git -C "$APP" reset -q --hard FETCH_HEAD
-git -C "$APP" clean -fdq   # files of an older copy; ignored data stays
-chown root:root "$APP"
-(cd "$APP" && npm ci --silent --no-fund --no-audit --omit=dev >/dev/null)
-install -d -o "$MIU_USER" -g "$MIU_USER" -m 0750 "$APP/runs" "$APP/.cache"
+# Each commit gets a folder of its own; /srv/miu points at the current one
+# (bin/miu-release). An older install's /srv/miu folder is kept as a release,
+# its runs/, .cache/ and .agent-codex/ moved to $DATA.
+install -d -m 0755 "$RELEASES" "$LIB"
+[ -d "$RELEASES/repo.git" ] || git init -q --bare "$RELEASES/repo.git"
+git -C "$RELEASES/repo.git" remote remove origin 2>/dev/null || true
+git -C "$RELEASES/repo.git" remote add origin "$MIU_REPO"
+git -C "$RELEASES/repo.git" fetch -q --no-tags origin "+$MIU_REF:refs/miu-release/install"
+MIU_SHA=$(git -C "$RELEASES/repo.git" rev-parse --verify "refs/miu-release/install^{commit}")
+git -C "$RELEASES/repo.git" show "$MIU_SHA:bin/miu-release" > "$LIB/.miu-release.new" 2>/dev/null || die "$MIU_REF has no bin/miu-release: this installer needs a Miu with side-by-side releases"
+install -o root -g root -m 0755 "$LIB/.miu-release.new" "$LIB/miu-release" && rm -f "$LIB/.miu-release.new"
+# It also writes miu.service.d/20-miu-release.conf: MIU_RUNS and QA_CACHE_DIR
+# name the data by its real folders in $DATA, the same in every release.
+restore_miu_on_failure() {
+  local result=$?
+  if [ "$result" != 0 ] && [ "$RESTORE_MIU" = 1 ]; then
+    systemctl start miu.service 2>/dev/null || true
+  fi
+}
+RESTORE_MIU=0
+if [ -d "$APP" ] && [ ! -L "$APP" ] && systemctl is-active -q miu.service; then RESTORE_MIU=1; fi
+trap restore_miu_on_failure EXIT
+MIU_USER="$MIU_USER" MIU_REPO_URL="$MIU_REPO" "$LIB/miu-release" deploy "$MIU_SHA" --no-restart
+install -d -o "$MIU_USER" -g "$MIU_USER" -m 0750 "$DATA/runs" "$DATA/.cache"
 if [ "$AGENT_USER_ON" = 1 ]; then
   # The agent passes through runs/ to its own run folder (Miu grants each one).
-  setfacl -m "u:$AGENT_USER:--x" "$APP/runs"
-  install -d -o "$MIU_USER" -g "$MIU_USER" -m 0750 "$APP/.agent-codex"
-  setfacl -m "u:$AGENT_USER:--x" "$APP/.agent-codex"
+  setfacl -m "u:$AGENT_USER:--x" "$DATA/runs"
+  install -d -o "$MIU_USER" -g "$MIU_USER" -m 0750 "$DATA/.agent-codex"
+  setfacl -m "u:$AGENT_USER:--x" "$DATA/.agent-codex"
 fi
 
 say "Installing Chromium"
@@ -207,7 +220,7 @@ EOF
 #!/bin/bash
 # qasite for the agent account, run as $MIU_USER: reset or log in to a QA site.
 case "\${1:-}:\${2:-}" in reset:pr|reset:dev|reset:fix|login:pr|login:dev|login:fix|info:) ;; *) echo "usage: qasite reset|login pr|dev|fix, or qasite info" >&2; exit 2 ;; esac
-export HOME=$MIU_HOME USER=$MIU_USER XDG_RUNTIME_DIR=/run/user/$MIU_UID PATH=$OPT/node/bin:/usr/bin:/bin QA_CACHE_DIR=$APP/.cache MIU_PROFILES=$ETC/profiles
+export HOME=$MIU_HOME USER=$MIU_USER XDG_RUNTIME_DIR=/run/user/$MIU_UID PATH=$OPT/node/bin:/usr/bin:/bin QA_CACHE_DIR=$DATA/.cache MIU_PROFILES=$ETC/profiles
 cd $APP && exec node lib/warmsites.mjs "\$@"
 EOF
   printf '#!/bin/bash\nexec sudo -n -u %s %s/rex-mcp\n' "$MIU_USER" "$LIB" > "$LIB/rex-as-qa"
@@ -270,7 +283,7 @@ if [ "$AGENT_USER_ON" = 1 ]; then
   setenv MIU_AGENT_CLAUDE "$OPT/node/bin/claude"
   setenv MIU_AGENT_CODEX "$OPT/node/bin/codex"
   setenv MIU_AGENT_BASE_PATH "$OPT/agent-bin:$OPT/node/bin:/usr/local/bin:/usr/bin:/bin"
-  setenv MIU_AGENT_CODEX_DIR "$APP/.agent-codex"
+  setenv MIU_AGENT_CODEX_DIR "$DATA/.agent-codex"
 fi
 if [ -n "$DOMAIN" ]; then
   setenv MIU_PUBLIC_URL "https://$DOMAIN"
@@ -288,7 +301,6 @@ if [ -n "$SANDBOX_USER" ]; then
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-yaml >/dev/null
   install -d -m 0755 "$LIB"
   echo "$SANDBOX_USER" > "$LIB/sandbox-user"
-  install -o root -g root -m 0755 "$APP/bin/miu-sandbox-ci" "$LIB/sandbox-ci"
   # CI job containers go here (bin/miu-sandbox-ci passes --cgroup-parent), capped
   # together; stop them all with: systemctl stop miu-ci.slice
   cat > /etc/systemd/system/miu-ci.slice <<SLICE
@@ -303,10 +315,11 @@ SLICE
   systemctl daemon-reload
   cat > /etc/sudoers.d/miu-sandbox-ci.tmp <<EOF
 # $MIU_USER may hand a pull request's files to Sandbox CI as $SANDBOX_USER, nothing else.
-$MIU_USER ALL=($SANDBOX_USER) NOPASSWD: $LIB/sandbox-ci
+$MIU_USER ALL=($SANDBOX_USER) NOPASSWD: $LIB/sandbox-ci, $LIB/versions/*/sandbox-ci
 EOF
   visudo -cqf /etc/sudoers.d/miu-sandbox-ci.tmp || die "the Sandbox CI sudoers rule did not validate"
   chmod 0440 /etc/sudoers.d/miu-sandbox-ci.tmp && mv /etc/sudoers.d/miu-sandbox-ci.tmp /etc/sudoers.d/miu-sandbox-ci
+  "$LIB/miu-release" worker
   setenv MIU_SANDBOX_USER "$SANDBOX_USER"
   setenv MIU_SANDBOX_WORKER "$LIB/sandbox-ci"
   # Sandbox runs act with --pull=false, so the runner image has to be here already.
@@ -343,13 +356,15 @@ EOF
 systemctl daemon-reload
 systemctl enable miu.service >/dev/null
 systemctl restart miu.service
+RESTORE_MIU=0
+trap - EXIT
 
 # ---------------------------------------------------------------- QA sites
 # The two WordPress sites every run uses. Made now, so the first test does not
 # wait while rexenv downloads MySQL and PHP; a second try finishes what a slow
 # first one left.
 say "Preparing the QA sites (the first time takes a few minutes)"
-prep() { (cd "$APP" && as_miu env HOME="$MIU_HOME" QA_CACHE_DIR="$APP/.cache" MIU_PROFILES="$ETC/profiles" timeout 1500 \
+prep() { (cd "$APP" && as_miu env HOME="$MIU_HOME" QA_CACHE_DIR="$DATA/.cache" MIU_PROFILES="$ETC/profiles" timeout 1500 \
   node --input-type=module -e 'await (await import("./lib/warmsites.mjs")).ensureSites(() => {}, ["pr", "dev"]);') >/tmp/miu-sites.log 2>&1; }
 prep || prep || say "The QA sites are not ready yet (see /tmp/miu-sites.log); the first test makes them."
 
